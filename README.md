@@ -1,0 +1,27 @@
+# PixivSort
+
+A Manifest V3 Chrome extension for browsing Pixiv tag pages by popularity and bookmark tiers without Pixiv Premium.
+
+## Features
+
+- **Popular mode**: Sorts illustrations and manga by Pixiv `users入り` bookmark tiers (100,000+ down to 50+) with automatic spaced-tag fallback for character tags and recommendation-based fallback when `users入り` tags aren't available.
+- **Bookmarked mode**: Filters artworks by specific bookmark tiers (`All`, `10000+`, `5000+`, `1000+`, `500+`, `100+`, `50+`) with instant switching between **Popular** and **Bookmarked** views.
+- **Non-destructive toggle**: Click an active **Popular** or **Bookmarked** button again to return to Pixiv's normal tab without reloading.
+- **Pixiv-style pagination**: Loads 60 artworks per page with progressive batch fetching beyond the 1,000-artwork limit.
+- **Real-time bookmarking**: Displays live liked/bookmarked heart state and lets you add or remove Pixiv bookmarks directly from the grid.
+- **Multi-page & Ugoira badges**: Shows accurate page-count badges for multi-image posts and play icons for Ugoira animations.
+- **Search option & reload persistence**: Respects Pixiv Search option filters (`All ages`, `R-18`, AI filter, etc.), remembers your active tab and bookmark tier across reloads, and caches recent results in `sessionStorage` for faster reloads.
+
+## Installation
+
+1. Clone or download this repository.
+2. Open `chrome://extensions` in Chrome.
+3. Enable **Developer mode** (top right).
+4. Click **Load unpacked** and select this project folder.
+
+## Usage
+
+- **Orange button**: `users入り` bookmark-tier results are available.
+- **Blue button**: Alternative popular/recommendation results are available.
+- **Default (uncolored) button**: No popular results found for the current tag/filters.
+- Works on Pixiv **Illustrations**, **Manga**, and **Artworks** tag search pages.

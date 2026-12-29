@@ -1,0 +1,185 @@
+.mashiro-hidden {
+    display: none !important;
+}
+
+#inj-pop,
+#inj-bm {
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    font: inherit;
+    color: inherit;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    user-select: none;
+}
+
+#inj-pop:hover,
+#inj-bm:hover {
+    opacity: 0.85;
+}
+
+#inj-pop.mashiro-active,
+#inj-bm.mashiro-active {
+    font-weight: 700;
+    text-decoration: underline;
+    text-underline-offset: 4px;
+}
+
+#mashiro-bm-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    box-sizing: border-box;
+    margin: 12px 0 20px;
+}
+
+.mashiro-bm-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(133, 133, 133, 0.35);
+    background: transparent;
+    color: #a0a0a0;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.mashiro-bm-pill:hover {
+    background-color: rgba(253, 158, 22, 0.15);
+    color: #fff;
+}
+
+.mashiro-bm-pill.mashiro-bm-pill-active {
+    background-color: rgb(253, 158, 22);
+    border-color: rgb(253, 158, 22);
+    color: #111;
+}
+
+#mashiro-empty {
+    text-align: center;
+    color: #858585;
+    font-size: 15px;
+    font-weight: 600;
+    padding: 48px 16px;
+}
+
+.mashiro-thumb-wrap {
+    position: relative;
+}
+
+.mashiro-page-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    line-height: 1.4;
+    pointer-events: none;
+}
+
+.mashiro-page-badge svg {
+    fill: currentColor;
+}
+
+.mashiro-ugoira-badge {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    z-index: 4;
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: rgba(0, 0, 0, 0.55);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+}
+
+.mashiro-ugoira-badge svg {
+    fill: currentColor;
+    margin-left: 2px;
+}
+
+#mashiro-pagination {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    margin: 36px 0 48px;
+    user-select: none;
+}
+
+.mashiro-page-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #858585;
+    font-size: 16px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.15s, color 0.15s;
+    padding: 0;
+}
+
+.mashiro-page-btn:hover:not(:disabled) {
+    background-color: rgba(133, 133, 133, 0.2);
+    color: #e0e0e0;
+}
+
+.mashiro-page-btn.mashiro-page-current {
+    background-color: rgba(133, 133, 133, 0.35);
+    color: #fff;
+    cursor: default;
+}
+
+.mashiro-page-arrow {
+    color: #a0a0a0;
+}
+
+.mashiro-heart-btn {
+    cursor: pointer;
+    position: relative;
+    z-index: 5;
+    pointer-events: auto;
+}
+
+.mashiro-heart-svg {
+    transition: transform 0.15s;
+}
+
+.mashiro-heart-btn:active .mashiro-heart-svg {
+    transform: scale(0.88);
+}
+
+.mashiro-heart-svg path {
+    fill: #fff;
+    stroke: #1f1f1f;
+    stroke-width: 2.2;
+    transition: fill 0.15s, stroke 0.15s;
+}
+
+.mashiro-heart-btn.mashiro-bookmarked .mashiro-heart-svg path {
+    fill: #ff4060;
+    stroke: #ff4060;
+}
