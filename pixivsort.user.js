@@ -455,9 +455,9 @@
     const PAGE_SIZE = 60;
     const MAX_PAGES = 50;
     const COUNT_TTL = 7 * 86400 * 1000;
-    const ENRICH_CONCURRENCY = 2;
-    const ENRICH_DELAY_MS = 350;
-    const RATE_LIMIT_COOLDOWN_MS = 60000;
+    const ENRICH_CONCURRENCY = 4;
+    const ENRICH_DELAY_MS = 100;
+    const RATE_LIMIT_COOLDOWN_MS = 45000;
     const COLOR_ORANGE = "rgb(253, 158, 22)";
     const COLOR_BLUE = "rgb(0, 150, 250)";
 
@@ -1318,7 +1318,7 @@
         updateStatusText();
 
         if (auto) {
-            await new Promise(r => setTimeout(r, 900));
+            await new Promise(r => setTimeout(r, 350));
             if (state.enrichStop || runId !== state.runId || !state.view) {
                 state.enriching = false;
                 updateStatusText();
