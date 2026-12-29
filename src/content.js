@@ -8,11 +8,17 @@
     const TAG_FAKE = "虚偽users入りタグ";
     const PAGE_SIZE = 60;
     const MAX_PAGES = 50;
+    const COUNT_TTL = 7 * 86400 * 1000;
+    const ENRICH_CONCURRENCY = 2;
+    const ENRICH_DELAY_MS = 350;
+    const RATE_LIMIT_COOLDOWN_MS = 60000;
     const COLOR_ORANGE = "rgb(253, 158, 22)";
     const COLOR_BLUE = "rgb(0, 150, 250)";
 
     const ID_POP = "inj-pop";
     const ID_BM = "inj-bm";
+    const ID_ACTION_BAR = "mashiro-action-bar";
+    const ID_TOOLBAR = "mashiro-toolbar";
     const ID_BM_BAR = "mashiro-bm-bar";
     const ID_GRID = "mashiro-grid";
     const ID_NAV = "mashiro-pagination";
@@ -23,12 +29,15 @@
 
     const emptyBuckets = () => Object.fromEntries(BUCKETS.map(k => [k, []]));
     const emptySuffixState = () => Object.fromEntries(SUFFIXES.map(k => [k, { nextPage: 1, done: false, loading: false }]));
+    const defaultFilters = () => ({ rating: "all", ratio: "all", ai: "all", type: "all" });
 
-    const state = (window.__mashiro = window.__mashiro || {
+    const state = (window.__pixivsort = window.__pixivsort || {
+        mode: null, // "tag" | "artist" | "bookmarks"
         grid: null,
         cardTpl: null,
         csrf: null,
         buckets: emptyBuckets(),
+        itemMap: new Map(),
         seen: new Set(),
         suffixState: emptySuffixState(),
         recoQueue: [],
@@ -38,6 +47,8 @@
         useSpace: false,
         isManga: false,
         view: null, // null | "popular" | "bookmarked"
+        metric: "bookmarks", // "bookmarks" | "likes" | "views"
+        filters: defaultFilters(),
         bmMin: 0,
         fetching: false,
         page: 1,
@@ -45,19 +56,125 @@
         firstPainted: false,
         lastUrl: "",
         runId: 0,
-        prefetchedAlt: null
+        prefetchedAlt: null,
+        enriching: false,
+        enrichPaused: false,
+        enrichDone: 0,
+        enrichTotal: 0,
+        rateLimitUntil: 0
     });
 
     const $id = id => document.getElementById(id);
-    const persistKey = () => `mashiro:view:${location.pathname}`;
-    const cacheKey = () => `mashiro:cache:v4:${location.pathname}${location.search}`;
+    const isMobile = () => window.innerWidth <= 900;
+    const persistKey = () => `pixivsort:view:${location.pathname}`;
+    const cacheKey = () => `pixivsort:cache:v5:${location.pathname}${location.search}`;
     const suffixMatch = s => (s ? s.match(/(((10|30|5)0+)users入り)$/) : null);
     const langPrefix = () => (location.pathname.startsWith("/en/") ? "/en" : "");
 
+    // ---- IndexedDB Count Cache (shared across tabs, 7-day TTL) ----
+    const memCounts = new Map();
+    let idbPromise = null;
+
+    function openCountDB() {
+        if (idbPromise) return idbPromise;
+        idbPromise = new Promise(resolve => {
+            try {
+                const req = indexedDB.open("pixivsort_counts_v1", 1);
+                req.onupgradeneeded = () => {
+                    const db = req.result;
+                    if (!db.objectStoreNames.contains("counts")) {
+                        db.createObjectStore("counts", { keyPath: "id" });
+                    }
+                };
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => resolve(null);
+            } catch {
+                resolve(null);
+            }
+        });
+        return idbPromise;
+    }
+
+    async function idbGetMany(ids) {
+        const out = new Map();
+        const missing = [];
+        const now = Date.now();
+        for (const id of ids) {
+            const m = memCounts.get(id);
+            if (m && now - m.ts <= COUNT_TTL) out.set(id, m);
+            else missing.push(id);
+        }
+        if (!missing.length) return out;
+
+        const db = await openCountDB();
+        if (!db) return out;
+        return new Promise(resolve => {
+            try {
+                const tx = db.transaction("counts", "readonly");
+                const store = tx.objectStore("counts");
+                for (const id of missing) {
+                    const req = store.get(id);
+                    req.onsuccess = () => {
+                        const r = req.result;
+                        if (r && now - (r.ts || 0) <= COUNT_TTL) {
+                            memCounts.set(id, r);
+                            out.set(id, r);
+                        }
+                    };
+                }
+                tx.oncomplete = () => resolve(out);
+                tx.onerror = () => resolve(out);
+            } catch {
+                resolve(out);
+            }
+        });
+    }
+
+    async function idbPut(rec) {
+        memCounts.set(rec.id, rec);
+        const db = await openCountDB();
+        if (!db) return;
+        try {
+            const tx = db.transaction("counts", "readwrite");
+            tx.objectStore("counts").put(rec);
+        } catch {}
+    }
+
+    // ---- Route Detection ----
+    function parseRoute() {
+        const p = location.pathname.replace(/^\/en(?=\/)/, "");
+        if (/^\/tags\/.+\/(?:illustrations|manga|artworks)\/?$/.test(p)) {
+            return { mode: "tag" };
+        }
+        if (isMobile() && /^\/tags\/[^/?#]+\/?$/.test(p)) {
+            return { mode: "tag" };
+        }
+        const bm = p.match(/^\/users\/(\d+)\/bookmarks\/artworks(?:\/([^/?#]+))?\/?$/);
+        if (bm) {
+            return {
+                mode: "bookmarks",
+                uid: bm[1],
+                tag: bm[2] ? decodeURIComponent(bm[2]) : "",
+                rest: new URLSearchParams(location.search).get("rest") === "hide" ? "hide" : "show"
+            };
+        }
+        const art = p.match(/^\/users\/(\d+)(?:\/(artworks|illustrations|manga)(?:\/([^/?#]+))?)?\/?$/);
+        if (art) {
+            return {
+                mode: "artist",
+                uid: art[1],
+                sub: art[2] || "artworks",
+                tag: art[3] ? decodeURIComponent(art[3]) : ""
+            };
+        }
+        return null;
+    }
+
+    // ---- Storage & Helpers ----
     function saveView(view, bmMin = 0) {
         try {
             if (!view) sessionStorage.removeItem(persistKey());
-            else sessionStorage.setItem(persistKey(), JSON.stringify({ view, bmMin }));
+            else sessionStorage.setItem(persistKey(), JSON.stringify({ view, bmMin, metric: state.metric }));
         } catch {}
     }
 
@@ -65,7 +182,11 @@
         try {
             const p = JSON.parse(sessionStorage.getItem(persistKey()) || "null");
             if (p && (p.view === "popular" || p.view === "bookmarked")) {
-                return { view: p.view, bmMin: Number(p.bmMin) || 0 };
+                return {
+                    view: p.view,
+                    bmMin: Number(p.bmMin) || 0,
+                    metric: ["bookmarks", "likes", "views"].includes(p.metric) ? p.metric : "bookmarks"
+                };
             }
         } catch {}
         return null;
@@ -110,7 +231,15 @@
         return q.trim();
     }
 
-    function waitFor(fn, timeout = 15000) {
+    function fmtNum(n) {
+        if (n == null || isNaN(n)) return "";
+        if (n >= 1000000) return `${(n / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
+        if (n >= 10000) return `${Math.round(n / 1000)}k`;
+        if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+        return String(n);
+    }
+
+    function waitFor(fn, timeout = 12000) {
         return new Promise(resolve => {
             const hit = fn();
             if (hit) return resolve(hit);
@@ -133,7 +262,7 @@
 
     function findFilterBtn(re) {
         for (const el of document.querySelectorAll('a,button,[role="button"],span,div')) {
-            if (el.id === ID_POP || el.id === ID_BM) continue;
+            if (el.id === ID_POP || el.id === ID_BM || el.closest(`#${ID_ACTION_BAR},#${ID_TOOLBAR}`)) continue;
             const txt = (el.textContent || "").trim();
             if (!txt || txt.length > 30 || !re.test(txt)) continue;
             if ([...el.children].some(c => re.test((c.textContent || "").trim()))) continue;
@@ -203,10 +332,21 @@
     const suffixUrl = (q, s, p = 1, sp = false) => searchUrl(sp ? `${q} ${s}users入り` : `${q}${s}users入り`, p, true);
     const recoUrl = id => `https://www.pixiv.net/ajax/illust/${id}/recommend/init?limit=180&lang=en`;
 
-    async function fetchJson(url) {
-        const res = await fetch(url, { credentials: "same-origin" });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
+    async function fetchJson(url, timeoutMs = 15000) {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), timeoutMs);
+        try {
+            const res = await fetch(url, { credentials: "same-origin", signal: ctrl.signal });
+            if (res.status === 429) {
+                const err = new Error("HTTP 429");
+                err.status = 429;
+                throw err;
+            }
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return await res.json();
+        } finally {
+            clearTimeout(t);
+        }
     }
 
     function setLeafText(el, text) {
@@ -232,21 +372,18 @@
 
     async function getCsrf(illustId) {
         if (state.csrf) return state.csrf;
-
         const sources = [
             $id("__NEXT_DATA__")?.textContent,
             document.querySelector('meta[name="global-data"],#meta-global-data')?.content,
             document.querySelector('meta[name="csrf-token"]')?.content,
             ...[...document.querySelectorAll("script:not([src])")].map(s => s.textContent)
         ];
-
         for (const src of sources) {
             if (!src) continue;
             if (/^[a-f0-9]{16,}$/i.test(src.trim())) return (state.csrf = src.trim());
             const tok = extractToken(src);
             if (tok) return (state.csrf = tok);
         }
-
         try {
             const url = illustId
                 ? `https://www.pixiv.net/bookmark_add.php?type=illust&illust_id=${encodeURIComponent(illustId)}`
@@ -278,6 +415,42 @@
         path.setAttribute("d", d);
         svg.appendChild(path);
         return svg;
+    }
+
+    const METRIC_ICONS = {
+        bookmarks: ["0 0 24 24", "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"],
+        likes: ["0 0 24 24", "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z"],
+        views: ["0 0 24 24", "M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zm0 12.5c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"]
+    };
+
+    function getMetricValue(item) {
+        if (state.metric === "likes") return item.l;
+        if (state.metric === "views") return item.v;
+        return item.b;
+    }
+
+    function makeCountBadge(item) {
+        const val = getMetricValue(item);
+        if (val == null) return null;
+        const badge = document.createElement("div");
+        badge.className = "mashiro-count-badge";
+        badge.dataset.metric = state.metric;
+        const [vb, d] = METRIC_ICONS[state.metric] || METRIC_ICONS.bookmarks;
+        badge.appendChild(makeSvg(vb, 11, d));
+        const txt = document.createElement("span");
+        txt.textContent = fmtNum(val);
+        badge.appendChild(txt);
+        return badge;
+    }
+
+    function updateCardBadgeInPlace(item) {
+        const card = $id(`inj-art-${item.id}`);
+        if (!card) return;
+        const wrap = card.querySelector(".mashiro-thumb-wrap");
+        if (!wrap) return;
+        wrap.querySelector(".mashiro-count-badge")?.remove();
+        const badge = makeCountBadge(item);
+        if (badge) wrap.appendChild(badge);
     }
 
     function wireBookmarkBtn(post, item) {
@@ -337,9 +510,9 @@
                 const data = await res.json();
                 if (data?.error) throw new Error(data.message || "API error");
                 item.bookmarkData = add ? { id: data?.body?.last_bookmark_id || "ok" } : null;
-                saveCache();
+                if (state.mode === "tag") saveCache();
             } catch (err) {
-                console.warn("[Mashiro] Bookmark failed:", err);
+                console.warn("[PixivSort] Bookmark failed:", err);
                 state.csrf = null;
                 item.bookmarkData = prev;
             } finally {
@@ -393,6 +566,8 @@
                     play.appendChild(makeSvg("0 0 24 24", 24, "M8 5v14l11-7z"));
                     a.appendChild(play);
                 }
+                const cBadge = makeCountBadge(item);
+                if (cBadge) a.appendChild(cBadge);
             } else if ((a.textContent || "").trim()) {
                 setLeafText(a, item.title);
             }
@@ -424,16 +599,49 @@
 
     const activeBuckets = () => (state.view === "bookmarked" ? activeSuffixes() : BUCKETS);
 
+    function passesFilters(item) {
+        const f = state.filters;
+        if (f.rating === "safe" && item.xRestrict > 0) return false;
+        if (f.rating === "r18" && item.xRestrict === 0) return false;
+        if (f.ai === "no_ai" && item.ai === 2) return false;
+        if (f.ai === "ai_only" && item.ai !== 2) return false;
+        if (f.type === "illust" && item.illustType !== 0) return false;
+        if (f.type === "manga" && item.illustType !== 1) return false;
+        if (f.type === "ugoira" && item.illustType !== 2) return false;
+        if (f.ratio !== "all" && item.w > 0 && item.h > 0) {
+            const r = item.w / item.h;
+            if (f.ratio === "landscape" && r <= 1.05) return false;
+            if (f.ratio === "portrait" && r >= 0.95) return false;
+            if (f.ratio === "square" && (r < 0.95 || r > 1.05)) return false;
+        }
+        return true;
+    }
+
+    function scoreItem(item) {
+        const exact = getMetricValue(item);
+        if (exact != null) return exact;
+        const tier = item.tier || 0;
+        if (state.metric === "likes") return tier * 0.5;
+        if (state.metric === "views") return tier * 10;
+        return tier * 0.99;
+    }
+
     function getOrdered() {
         const out = [];
         for (const k of activeBuckets()) {
             const arr = state.buckets[k];
-            if (arr.length) out.push(...arr);
+            if (arr.length) {
+                for (const item of arr) {
+                    if (passesFilters(item)) out.push(item);
+                }
+            }
         }
+        out.sort((a, b) => scoreItem(b) - scoreItem(a));
         return out;
     }
 
     function hasMore() {
+        if (state.mode !== "tag") return false;
         if (state.hasPop && activeSuffixes().some(s => !state.suffixState[s].done && state.suffixState[s].nextPage <= MAX_PAGES)) {
             return true;
         }
@@ -447,9 +655,12 @@
         if (bm) bm.classList.toggle(CLS_ACTIVE, state.view === "bookmarked");
     }
 
-    function slimItem(i) {
+    function slimItem(i, bucket = "other") {
+        const id = String(i.id);
+        const cached = memCounts.get(id);
+        const valid = cached && Date.now() - cached.ts <= COUNT_TTL;
         return {
-            id: String(i.id),
+            id,
             userId: String(i.userId || ""),
             url: i.url || "",
             title: i.title || "",
@@ -459,6 +670,13 @@
             pageCount: Number(i.pageCount) || 1,
             illustType: Number(i.illustType) || 0,
             xRestrict: Number(i.xRestrict) || 0,
+            w: Number(i.width) || 0,
+            h: Number(i.height) || 0,
+            ai: Number(i.aiType) || 0,
+            tier: Number(bucket) || 0,
+            b: valid ? cached.b : null,
+            l: valid ? cached.l : null,
+            v: valid ? cached.v : null,
             bookmarkData: i.bookmarkData ? { id: i.bookmarkData.id } : null
         };
     }
@@ -473,12 +691,14 @@
         const id = String(i.id);
         if (state.seen.has(id)) return false;
 
-        const t = Number(i.illustType);
-        if (!state.isManga && t === 1) return false;
-        if (state.isManga && t === 0) return false;
-        if (filters.mode === "r18" && Number(i.xRestrict) === 0) return false;
-        if (filters.mode === "safe" && Number(i.xRestrict) > 0) return false;
-        if (filters.ai === "1" && Number(i.aiType) === 2) return false;
+        if (state.mode === "tag") {
+            const t = Number(i.illustType);
+            if (!state.isManga && t === 1) return false;
+            if (state.isManga && t === 0) return false;
+            if (filters.mode === "r18" && Number(i.xRestrict) === 0) return false;
+            if (filters.mode === "safe" && Number(i.xRestrict) > 0) return false;
+            if (filters.ai === "1" && Number(i.aiType) === 2) return false;
+        }
 
         const tags = Array.isArray(i.tags) ? i.tags : [];
         if (tags.includes(TAG_FAKE)) return false;
@@ -496,13 +716,15 @@
             bucket = "other";
         }
 
+        const item = slimItem(i, bucket);
         state.seen.add(id);
-        state.buckets[bucket].push(slimItem(i));
+        state.itemMap.set(id, item);
+        state.buckets[bucket].push(item);
         scheduleRender();
         return true;
     }
 
-    function scheduleRender() {
+    function scheduleRender(delay = 120) {
         if (!state.firstPainted) {
             state.firstPainted = true;
             requestAnimationFrame(() => state.view && renderPage(false));
@@ -512,71 +734,307 @@
         state.renderTimer = setTimeout(() => {
             state.renderTimer = null;
             if (state.view) renderPage(false);
-        }, 80);
+        }, delay);
     }
 
-    function alignBmBar() {
-        const bar = $id(ID_BM_BAR);
-        const grid = $id(ID_GRID);
-        if (!bar || !grid || !bar.parentElement) return;
-        const rect = (grid.firstElementChild || grid).getBoundingClientRect();
-        if (rect.width > 0) {
-            const pad = Math.max(0, Math.round(rect.left - bar.parentElement.getBoundingClientRect().left));
-            bar.style.paddingLeft = bar.style.paddingRight = `${pad}px`;
+    // ---- Fast Progressive Count Enricher (Rate-Limit Safe) ----
+    function updateStatusText() {
+        const el = document.querySelector(`#${ID_TOOLBAR} .mashiro-status`);
+        const btn = document.querySelector(`#${ID_TOOLBAR} .mashiro-count-btn`);
+        if (btn) btn.disabled = state.enriching || Date.now() < state.rateLimitUntil;
+        if (!el) return;
+        const total = state.seen.size;
+        if (!total) {
+            el.textContent = state.fetching ? "Loading..." : "";
+            return;
+        }
+        const rem = Math.ceil((state.rateLimitUntil - Date.now()) / 1000);
+        if (rem > 0) {
+            el.textContent = `Rate-limited — wait ${rem}s`;
+        } else if (state.enriching) {
+            el.textContent = `Counting ${state.enrichDone}/${state.enrichTotal}…`;
+        } else {
+            const ranked = [...state.itemMap.values()].filter(x => x.b != null).length;
+            el.textContent = ranked ? `${ranked}/${total} counted` : `${total} loaded`;
         }
     }
 
-    if (!window.__mashiroResizeBound) {
-        window.__mashiroResizeBound = true;
-        window.addEventListener("resize", () => state.view === "bookmarked" && alignBmBar());
+    async function enrichCounts(runId, auto = true) {
+        if (state.enriching || runId !== state.runId || !state.view) return;
+        const ordered = getOrdered();
+        const start = (state.page - 1) * PAGE_SIZE;
+        const pageItems = ordered.slice(start, start + PAGE_SIZE);
+        const uncounted = pageItems.filter(x => x.b == null);
+
+        // Always hydrate from IndexedDB first (instant, zero network requests)
+        if (uncounted.length) {
+            const cached = await idbGetMany(uncounted.map(x => x.id));
+            if (runId !== state.runId || !state.view) return;
+            let hydrated = 0;
+            for (const item of uncounted) {
+                const rec = cached.get(item.id);
+                if (rec) {
+                    item.b = rec.b;
+                    item.l = rec.l;
+                    item.v = rec.v;
+                    updateCardBadgeInPlace(item);
+                    hydrated++;
+                }
+            }
+            if (hydrated) renderPage(false);
+        }
+
+        // On Tag pages in Bookmarks mode, skip automatic network counting to avoid rate limits
+        // (users入り already orders them; user can click "Count page" or switch to Likes/Views)
+        if (auto && state.mode === "tag" && state.metric === "bookmarks") {
+            updateStatusText();
+            return;
+        }
+
+        if (Date.now() < state.rateLimitUntil) {
+            updateStatusText();
+            return;
+        }
+
+        const queue = pageItems.filter(x => x.b == null);
+        if (!queue.length) {
+            updateStatusText();
+            return;
+        }
+
+        state.enriching = true;
+        state.enrichPaused = false;
+        state.enrichDone = 0;
+        state.enrichTotal = queue.length;
+        updateStatusText();
+
+        // Let thumbnails finish loading before starting API requests
+        await new Promise(r => setTimeout(r, 900));
+        if (runId !== state.runId || !state.view) {
+            state.enriching = false;
+            return;
+        }
+
+        let idx = 0;
+        let active = 0;
+        let aborted = false;
+
+        await new Promise(resolve => {
+            const pump = () => {
+                if (aborted || runId !== state.runId || !state.view || idx >= queue.length) {
+                    if (active === 0) resolve();
+                    return;
+                }
+                while (!aborted && active < ENRICH_CONCURRENCY && idx < queue.length) {
+                    const item = queue[idx++];
+                    active++;
+                    fetchJson(`https://www.pixiv.net/ajax/illust/${item.id}`, 15000)
+                        .then(data => {
+                            if (aborted || runId !== state.runId || !state.view) return;
+                            const body = data?.body;
+                            if (body && typeof body.bookmarkCount === "number") {
+                                const rec = {
+                                    id: item.id,
+                                    b: Number(body.bookmarkCount) || 0,
+                                    l: Number(body.likeCount) || 0,
+                                    v: Number(body.viewCount) || 0,
+                                    ts: Date.now()
+                                };
+                                item.b = rec.b;
+                                item.l = rec.l;
+                                item.v = rec.v;
+                                idbPut(rec);
+                                updateCardBadgeInPlace(item);
+                            }
+                            state.enrichDone++;
+                        })
+                        .catch(err => {
+                            if (err?.status === 429) {
+                                aborted = true;
+                                state.enrichPaused = true;
+                                state.rateLimitUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+                            } else {
+                                state.enrichDone++;
+                            }
+                        })
+                        .finally(() => {
+                            active--;
+                            updateStatusText();
+                            if (!aborted && runId === state.runId && state.view && idx < queue.length) {
+                                setTimeout(pump, ENRICH_DELAY_MS);
+                            } else if (active === 0) {
+                                resolve();
+                            }
+                        });
+                }
+            };
+            pump();
+        });
+
+        state.enriching = false;
+        if (runId === state.runId && state.view) {
+            renderPage(false);
+            updateStatusText();
+        }
     }
 
-    function renderBmBar() {
+    // ---- Toolbar & Alignment ----
+    function alignBars() {
+        if (isMobile()) return;
+        const grid = $id(ID_GRID) || state.grid;
+        if (!grid) return;
+        const rect = (grid.firstElementChild || grid).getBoundingClientRect();
+        if (rect.width <= 0) return;
+        for (const id of [ID_TOOLBAR, ID_ACTION_BAR]) {
+            const el = $id(id);
+            if (!el || !el.parentElement) continue;
+            const pad = Math.max(0, Math.round(rect.left - el.parentElement.getBoundingClientRect().left));
+            el.style.paddingLeft = el.style.paddingRight = `${pad}px`;
+        }
+    }
+
+    if (!window.__pixivsortResizeBound) {
+        window.__pixivsortResizeBound = true;
+        window.addEventListener("resize", () => alignBars());
+    }
+
+    function makeSelect(options, current, onChange) {
+        const sel = document.createElement("select");
+        sel.className = "mashiro-select" + (current !== "all" ? " mashiro-filter-on" : "");
+        for (const [val, label] of options) {
+            const opt = document.createElement("option");
+            opt.value = val;
+            opt.textContent = label;
+            if (val === current) opt.selected = true;
+            sel.appendChild(opt);
+        }
+        sel.onchange = () => onChange(sel.value);
+        return sel;
+    }
+
+    function renderToolbar() {
         const grid = $id(ID_GRID);
-        let bar = $id(ID_BM_BAR);
-        if (state.view !== "bookmarked" || !grid) {
+        let bar = $id(ID_TOOLBAR);
+        if (!state.view || !grid) {
             bar?.remove();
             return;
         }
         if (!bar) {
             bar = document.createElement("div");
-            bar.id = ID_BM_BAR;
+            bar.id = ID_TOOLBAR;
             grid.insertAdjacentElement("beforebegin", bar);
         }
         bar.innerHTML = "";
-        for (const [label, val] of BM_THRESHOLDS) {
+
+        // Row 1: Sort metric + Filters + Status
+        const row1 = document.createElement("div");
+        row1.className = "mashiro-toolbar-row";
+
+        const seg = document.createElement("div");
+        seg.className = "mashiro-seg";
+        for (const [m, label] of [["bookmarks", "Bookmarks"], ["likes", "Likes"], ["views", "Views"]]) {
             const btn = document.createElement("button");
             btn.type = "button";
-            btn.className = "mashiro-bm-pill" + (state.bmMin === val ? " mashiro-bm-pill-active" : "");
+            btn.className = "mashiro-seg-btn" + (state.metric === m ? " mashiro-seg-active" : "");
             btn.textContent = label;
-            btn.onclick = async () => {
-                state.bmMin = val;
+            btn.onclick = () => {
+                if (state.metric === m) return;
+                state.metric = m;
                 state.page = 1;
-                saveView("bookmarked", val);
-                const runId = state.runId;
-                const query = getQuery();
-                const needed = query && state.hasPop
-                    ? activeSuffixes().filter(s => !state.suffixState[s].done && state.buckets[s].length < PAGE_SIZE)
-                    : [];
-                renderPage(false, needed.length > 0);
-                if (needed.length) {
-                    const filters = getUrlFilters();
-                    await Promise.allSettled(
-                        needed.map(async s => {
-                            for (let k = 0; k < 2 && runId === state.runId && state.view === "bookmarked" && !state.suffixState[s].done; k++) {
-                                await fetchSuffixPage(query, s, runId, filters);
-                            }
-                        })
-                    );
-                    if (runId === state.runId && state.view === "bookmarked") {
-                        renderPage(false, false);
-                        if (state.seen.size > 0) saveCache();
-                    }
-                }
+                saveView(state.view, state.bmMin);
+                renderPage(false);
+                enrichCounts(state.runId);
             };
-            bar.appendChild(btn);
+            seg.appendChild(btn);
         }
-        requestAnimationFrame(alignBmBar);
+        row1.appendChild(seg);
+
+        row1.appendChild(
+            makeSelect(
+                [["all", "Rating: All"], ["safe", "Safe"], ["r18", "R-18"]],
+                state.filters.rating,
+                v => { state.filters.rating = v; state.page = 1; renderPage(false); }
+            )
+        );
+        row1.appendChild(
+            makeSelect(
+                [["all", "Ratio: All"], ["landscape", "Landscape"], ["portrait", "Portrait"], ["square", "Square"]],
+                state.filters.ratio,
+                v => { state.filters.ratio = v; state.page = 1; renderPage(false); }
+            )
+        );
+        row1.appendChild(
+            makeSelect(
+                [["all", "AI: All"], ["no_ai", "No AI"], ["ai_only", "AI Only"]],
+                state.filters.ai,
+                v => { state.filters.ai = v; state.page = 1; renderPage(false); }
+            )
+        );
+        row1.appendChild(
+            makeSelect(
+                [["all", "Type: All"], ["illust", "Illust"], ["manga", "Manga"], ["ugoira", "Ugoira"]],
+                state.filters.type,
+                v => { state.filters.type = v; state.page = 1; renderPage(false); }
+            )
+        );
+
+        const countBtn = document.createElement("button");
+        countBtn.type = "button";
+        countBtn.className = "mashiro-count-btn";
+        countBtn.textContent = "Count page";
+        countBtn.title = "Fetch exact bookmarks, likes & views for this page";
+        countBtn.onclick = () => enrichCounts(state.runId, false);
+        row1.appendChild(countBtn);
+
+        const status = document.createElement("span");
+        status.className = "mashiro-status";
+        row1.appendChild(status);
+        bar.appendChild(row1);
+
+        // Row 2: Bookmarked tier pills (Tag pages in Bookmarked mode)
+        if (state.mode === "tag" && state.view === "bookmarked") {
+            const bmRow = document.createElement("div");
+            bmRow.id = ID_BM_BAR;
+            for (const [label, val] of BM_THRESHOLDS) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "mashiro-bm-pill" + (state.bmMin === val ? " mashiro-bm-pill-active" : "");
+                btn.textContent = label;
+                btn.onclick = async () => {
+                    state.bmMin = val;
+                    state.page = 1;
+                    saveView("bookmarked", val);
+                    const runId = state.runId;
+                    const query = getQuery();
+                    const needed = query && state.hasPop
+                        ? activeSuffixes().filter(s => !state.suffixState[s].done && state.buckets[s].length < PAGE_SIZE)
+                        : [];
+                    renderPage(false, needed.length > 0);
+                    if (needed.length) {
+                        const filters = getUrlFilters();
+                        await Promise.allSettled(
+                            needed.map(async s => {
+                                for (let k = 0; k < 2 && runId === state.runId && state.view === "bookmarked" && !state.suffixState[s].done; k++) {
+                                    await fetchSuffixPage(query, s, runId, filters);
+                                }
+                            })
+                        );
+                        if (runId === state.runId && state.view === "bookmarked") {
+                            renderPage(false, false);
+                            if (state.seen.size > 0) saveCache();
+                            enrichCounts(runId);
+                        }
+                    } else {
+                        enrichCounts(runId);
+                    }
+                };
+                bmRow.appendChild(btn);
+            }
+            bar.appendChild(bmRow);
+        }
+
+        updateStatusText();
+        requestAnimationFrame(alignBars);
     }
 
     function renderPagination(totalPages) {
@@ -586,16 +1044,17 @@
         if (!nav) {
             nav = document.createElement("nav");
             nav.id = ID_NAV;
-            nav.setAttribute("aria-label", "Mashiro pagination");
+            nav.setAttribute("aria-label", "PixivSort pagination");
             grid.insertAdjacentElement("afterend", nav);
         }
         nav.innerHTML = "";
         if (totalPages <= 1 && !hasMore()) return;
 
         const cur = state.page;
-        let start = Math.max(1, cur - 3);
-        let end = Math.min(totalPages, start + 6);
-        start = Math.max(1, end - 6);
+        const win = isMobile() ? 4 : 6;
+        let start = Math.max(1, cur - Math.floor(win / 2));
+        let end = Math.min(totalPages, start + win);
+        start = Math.max(1, end - win);
 
         if (cur > 1) {
             const b = document.createElement("button");
@@ -629,21 +1088,36 @@
     function renderPage(scroll = false, forceLoading = false) {
         const grid = $id(ID_GRID);
         if (!grid) return;
-        renderBmBar();
+        renderToolbar();
 
         const ordered = getOrdered();
         const totalPages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
         if (state.page > totalPages) state.page = totalPages;
 
+        const existingCards = new Map();
+        for (const child of [...grid.children]) {
+            if (child.id && child.id.startsWith("inj-art-")) existingCards.set(child.id, child);
+        }
+
         const frag = document.createDocumentFragment();
         const start = (state.page - 1) * PAGE_SIZE;
         for (const item of ordered.slice(start, start + PAGE_SIZE)) {
-            const card = buildCard(item);
-            if (card) frag.appendChild(card);
+            const existing = existingCards.get(`inj-art-${item.id}`);
+            if (existing) {
+                const wrap = existing.querySelector(".mashiro-thumb-wrap");
+                if (wrap) {
+                    wrap.querySelector(".mashiro-count-badge")?.remove();
+                    const cBadge = makeCountBadge(item);
+                    if (cBadge) wrap.appendChild(cBadge);
+                }
+                frag.appendChild(existing);
+            } else {
+                const card = buildCard(item);
+                if (card) frag.appendChild(card);
+            }
         }
 
-        grid.innerHTML = "";
-        grid.appendChild(frag);
+        grid.replaceChildren(frag);
 
         let empty = $id(ID_EMPTY);
         if (ordered.length === 0) {
@@ -655,19 +1129,17 @@
             const loading = forceLoading || state.fetching || activeSuffixes().some(s => state.suffixState[s]?.loading);
             empty.textContent = loading
                 ? "Loading artworks..."
-                : state.view === "bookmarked" && state.bmMin
-                  ? "No artworks found in this tier."
-                  : "No artworks found.";
+                : "No artworks match the current filters.";
         } else {
             empty?.remove();
         }
 
-        requestAnimationFrame(alignBmBar);
+        requestAnimationFrame(alignBars);
         renderPagination(totalPages);
         syncButtonStates();
 
         if (scroll) {
-            ($id(ID_BM_BAR) || $id(ID_POP) || grid).scrollIntoView({ behavior: "smooth", block: "start" });
+            ($id(ID_TOOLBAR) || $id(ID_ACTION_BAR) || $id(ID_POP) || grid).scrollIntoView({ behavior: "smooth", block: "start" });
         }
     }
 
@@ -685,12 +1157,14 @@
         const updated = Math.max(1, Math.ceil(getOrdered().length / PAGE_SIZE));
         state.page = Math.min(target, updated);
         renderPage(true);
+        enrichCounts(runId);
 
         if (state.page >= updated - 1 && hasMore()) {
             fetchBatch(query, runId, 2);
         }
     }
 
+    // ---- Tag Page Fetchers ----
     async function fetchSuffixPage(query, suffix, runId, filters) {
         const info = state.suffixState[suffix];
         if (!info || info.done || info.loading || info.nextPage > MAX_PAGES || runId !== state.runId || !state.view) return;
@@ -763,6 +1237,7 @@
             if (runId === state.runId && state.view) {
                 renderPage(false);
                 if (state.seen.size > 0) saveCache();
+                enrichCounts(runId);
             }
         }
     }
@@ -783,10 +1258,81 @@
         } catch {}
     }
 
+    // ---- Artist & Bookmarks Page Fetchers ----
+    async function fetchArtistWorks(route, runId) {
+        state.fetching = true;
+        try {
+            if (route.tag) {
+                const cat = route.sub === "manga" ? "manga" : "illusts";
+                for (let offset = 0; offset < 600 && runId === state.runId && state.view; offset += 48) {
+                    const url = `https://www.pixiv.net/ajax/user/${route.uid}/${cat}/tag?tag=${encodeURIComponent(route.tag)}&offset=${offset}&limit=48&lang=en`;
+                    const data = await fetchJson(url);
+                    const works = data?.body?.works || [];
+                    works.forEach(i => collect(i, null, runId, true, {}));
+                    if (works.length < 48) break;
+                }
+            } else {
+                const all = await fetchJson(`https://www.pixiv.net/ajax/user/${route.uid}/profile/all?lang=en`);
+                if (runId !== state.runId || !state.view) return;
+                const body = all?.body || {};
+                const ids = [];
+                if (route.sub !== "manga" && body.illusts && typeof body.illusts === "object") {
+                    ids.push(...Object.keys(body.illusts));
+                }
+                if (route.sub !== "illustrations" && body.manga && typeof body.manga === "object") {
+                    ids.push(...Object.keys(body.manga));
+                }
+                ids.sort((a, b) => Number(b) - Number(a));
+                const limited = ids.slice(0, 600);
+                for (let i = 0; i < limited.length && runId === state.runId && state.view; i += 48) {
+                    const chunk = limited.slice(i, i + 48);
+                    const qs = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join("&");
+                    const data = await fetchJson(
+                        `https://www.pixiv.net/ajax/user/${route.uid}/profile/illusts?${qs}&work_category=illustManga&is_first_page=1&lang=en`
+                    );
+                    if (runId !== state.runId || !state.view) return;
+                    const works = Object.values(data?.body?.works || {});
+                    works.forEach(w => collect(w, null, runId, true, {}));
+                }
+            }
+        } catch (err) {
+            console.warn("[PixivSort] Artist fetch failed:", err);
+        } finally {
+            state.fetching = false;
+            if (runId === state.runId && state.view) {
+                renderPage(false);
+                enrichCounts(runId);
+            }
+        }
+    }
+
+    async function fetchBookmarksWorks(route, runId) {
+        state.fetching = true;
+        try {
+            for (let offset = 0; offset < 600 && runId === state.runId && state.view; offset += 48) {
+                const url = `https://www.pixiv.net/ajax/user/${route.uid}/illusts/bookmarks?tag=${encodeURIComponent(route.tag)}&offset=${offset}&limit=48&rest=${route.rest}&lang=en`;
+                const data = await fetchJson(url);
+                if (runId !== state.runId || !state.view) return;
+                const works = data?.body?.works || [];
+                works.forEach(w => collect(w, null, runId, true, {}));
+                if (works.length < 48) break;
+            }
+        } catch (err) {
+            console.warn("[PixivSort] Bookmarks fetch failed:", err);
+        } finally {
+            state.fetching = false;
+            if (runId === state.runId && state.view) {
+                renderPage(false);
+                enrichCounts(runId);
+            }
+        }
+    }
+
+    // ---- Grid Mount / Hide / Restore ----
     function mountGrid() {
         $id(ID_GRID)?.remove();
         $id(ID_NAV)?.remove();
-        $id(ID_BM_BAR)?.remove();
+        $id(ID_TOOLBAR)?.remove();
         $id(ID_EMPTY)?.remove();
         if (!state.grid || !document.contains(state.grid)) return null;
 
@@ -813,7 +1359,7 @@
     function restoreOriginal() {
         $id(ID_GRID)?.remove();
         $id(ID_NAV)?.remove();
-        $id(ID_BM_BAR)?.remove();
+        $id(ID_TOOLBAR)?.remove();
         $id(ID_EMPTY)?.remove();
         document.querySelectorAll(`.${CLS_HIDDEN}`).forEach(el => el.classList.remove(CLS_HIDDEN));
     }
@@ -822,6 +1368,7 @@
         clearTimeout(state.renderTimer);
         state.renderTimer = null;
         state.buckets = emptyBuckets();
+        state.itemMap = new Map();
         state.seen = new Set();
         state.suffixState = emptySuffixState();
         state.recoQueue = [];
@@ -829,6 +1376,10 @@
         state.page = 1;
         state.fetching = false;
         state.firstPainted = false;
+        state.enriching = false;
+        state.enrichPaused = false;
+        state.enrichDone = 0;
+        state.enrichTotal = 0;
     }
 
     function exitView(clearSaved = true) {
@@ -846,7 +1397,14 @@
         for (const k of BUCKETS) {
             for (const item of cached.buckets[k] || []) {
                 if (!item?.id || state.seen.has(item.id)) continue;
+                const c = memCounts.get(item.id);
+                if (c && Date.now() - c.ts <= COUNT_TTL) {
+                    item.b = c.b;
+                    item.l = c.l;
+                    item.v = c.v;
+                }
                 state.seen.add(item.id);
+                state.itemMap.set(item.id, item);
                 state.buckets[k].push(item);
                 count++;
             }
@@ -855,17 +1413,20 @@
     }
 
     async function enterView(view, bmMin = 0, cached = null) {
-        if (!state.hasPop && !state.hasAlt) return;
+        const route = parseRoute();
+        if (!route) return;
+        if (route.mode === "tag" && !state.hasPop && !state.hasAlt) return;
 
-        // Instant switch between Popular and Bookmarked
+        // Instant switch between Popular and Bookmarked on tag pages
         const existing = $id(ID_GRID);
-        if (state.view && existing && state.seen.size > 0) {
+        if (route.mode === "tag" && state.view && existing && state.seen.size > 0) {
             state.view = view;
             state.bmMin = view === "bookmarked" ? bmMin : 0;
             state.page = 1;
             existing.classList.remove(CLS_HIDDEN);
             saveView(view, state.bmMin);
             renderPage(false);
+            enrichCounts(state.runId);
             return;
         }
 
@@ -873,6 +1434,7 @@
 
         const runId = ++state.runId;
         resetData();
+        state.mode = route.mode;
         state.view = view;
         state.bmMin = view === "bookmarked" ? bmMin : 0;
         state.isManga = location.href.includes("/manga");
@@ -880,12 +1442,23 @@
 
         mountGrid();
         hideOriginal();
-        renderBmBar();
+        renderToolbar();
         syncButtonStates();
 
+        if (route.mode === "artist") {
+            await fetchArtistWorks(route, runId);
+            return;
+        }
+        if (route.mode === "bookmarks") {
+            await fetchBookmarksWorks(route, runId);
+            return;
+        }
+
+        // Tag page
         if (cached && hydrateCache(cached)) {
             state.firstPainted = true;
             renderPage(false);
+            enrichCounts(runId);
         }
 
         const query = getQuery();
@@ -899,20 +1472,11 @@
         if (runId === state.runId && state.view === view) {
             renderPage(false);
             if (state.seen.size > 0) saveCache();
+            enrichCounts(runId);
         }
     }
 
-    function injectBtn(og, id, label, view) {
-        let btn = $id(id);
-        if (!btn) {
-            btn = document.createElement("button");
-            btn.type = "button";
-            btn.id = id;
-            btn.className = og.className;
-        }
-        if (og.nextElementSibling !== btn) {
-            og.insertAdjacentElement("afterend", btn);
-        }
+    function wireToggleBtn(btn, label, view) {
         btn.textContent = label;
         btn.style.color = "";
         btn.classList.remove(CLS_ACTIVE);
@@ -923,6 +1487,40 @@
             else enterView(view, view === "bookmarked" ? state.bmMin : 0);
         };
         return btn;
+    }
+
+    function injectBtn(og, id, label, view) {
+        let btn = $id(id);
+        if (!btn) {
+            btn = document.createElement("button");
+            btn.type = "button";
+            btn.id = id;
+            btn.className = og.className;
+        }
+        if (og.nextElementSibling !== btn) og.insertAdjacentElement("afterend", btn);
+        return wireToggleBtn(btn, label, view);
+    }
+
+    function injectActionBar(grid, buttons) {
+        let bar = $id(ID_ACTION_BAR);
+        if (!bar) {
+            bar = document.createElement("div");
+            bar.id = ID_ACTION_BAR;
+        }
+        if (grid.previousElementSibling !== bar) {
+            grid.insertAdjacentElement("beforebegin", bar);
+        }
+        bar.innerHTML = "";
+        const refs = {};
+        for (const [id, label, view] of buttons) {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.id = id;
+            bar.appendChild(btn);
+            refs[id] = wireToggleBtn(btn, label, view);
+        }
+        requestAnimationFrame(alignBars);
+        return refs;
     }
 
     async function checkAvailability(query) {
@@ -940,49 +1538,84 @@
     }
 
     async function init() {
-        if (!/\/tags\/.+\/(?:illustrations|manga|artworks)/.test(location.pathname)) {
+        const route = parseRoute();
+        if (!route) {
             state.lastUrl = location.href;
-            exitView(false);
+            $id(ID_ACTION_BAR)?.remove();
+            if (state.view || document.querySelector(`.${CLS_HIDDEN}`)) exitView(false);
             return;
         }
         if (state.lastUrl === location.href && $id(ID_POP)) return;
         state.lastUrl = location.href;
+        state.mode = route.mode;
+        state.filters = defaultFilters();
 
         exitView(false);
-        const query = getQuery();
-        if (!query) return;
+        $id(ID_ACTION_BAR)?.remove();
 
         const initId = ++state.runId;
         const saved = loadView();
-        const cached = loadCache();
+        if (saved?.metric) state.metric = saved.metric;
 
-        const popSortP = waitFor(() => findFilterBtn(/^(Sort by popularity|人気順)$/i));
+        // Artist & Bookmarks pages
+        if (route.mode === "artist" || route.mode === "bookmarks") {
+            const grid = await waitFor(captureGrid, 10000);
+            if (!grid || initId !== state.runId) return;
+            injectActionBar(grid, [[ID_POP, "Sort by Popular", "popular"]]);
+            if (saved?.view === "popular") {
+                await enterView("popular", 0);
+            }
+            return;
+        }
+
+        // Tag page
+        const query = getQuery();
+        if (!query) return;
+
+        const cached = loadCache();
+        const popSortP = waitFor(() => findFilterBtn(/^(Sort by popularity|人気順)$/i), isMobile() ? 1800 : 12000);
         const gridP = waitFor(captureGrid, 10000);
         const availP = cached
             ? Promise.resolve({ hasPop: cached.hasPop, useSpace: cached.useSpace, hasAlt: cached.hasAlt })
             : checkAvailability(query);
 
         const ogPop = await popSortP;
-        if (!ogPop || initId !== state.runId) return;
+        if (initId !== state.runId) return;
 
-        let injPop = injectBtn(ogPop, ID_POP, "Popular", "popular");
-        let ogBm = findFilterBtn(/^(Most bookmarked|ブックマーク数順?)$/i);
-        let injBm = ogBm ? injectBtn(ogBm, ID_BM, "Bookmarked", "bookmarked") : null;
+        let injPop = null;
+        let injBm = null;
+
+        if (ogPop) {
+            injPop = injectBtn(ogPop, ID_POP, "Popular", "popular");
+            const ogBm = findFilterBtn(/^(Most bookmarked|ブックマーク数順?)$/i);
+            injBm = ogBm ? injectBtn(ogBm, ID_BM, "Bookmarked", "bookmarked") : null;
+        } else {
+            const grid = await gridP;
+            if (!grid || initId !== state.runId) return;
+            const refs = injectActionBar(grid, [
+                [ID_POP, "Popular", "popular"],
+                [ID_BM, "Bookmarked", "bookmarked"]
+            ]);
+            injPop = refs[ID_POP];
+            injBm = refs[ID_BM];
+        }
 
         const avail = await availP;
         if (initId !== state.runId) return;
 
-        const latestPop = findFilterBtn(/^(Sort by popularity|人気順)$/i);
-        if (latestPop && latestPop.nextElementSibling !== injPop) latestPop.insertAdjacentElement("afterend", injPop);
-        ogBm = ogBm && document.contains(ogBm) ? ogBm : findFilterBtn(/^(Most bookmarked|ブックマーク数順?)$/i);
-        if (ogBm) injBm = injectBtn(ogBm, ID_BM, "Bookmarked", "bookmarked");
+        if (ogPop) {
+            const latestPop = findFilterBtn(/^(Sort by popularity|人気順)$/i);
+            if (latestPop && latestPop.nextElementSibling !== injPop) latestPop.insertAdjacentElement("afterend", injPop);
+            const latestBm = findFilterBtn(/^(Most bookmarked|ブックマーク数順?)$/i);
+            if (latestBm) injBm = injectBtn(latestBm, ID_BM, "Bookmarked", "bookmarked");
+        }
 
         state.hasPop = avail.hasPop;
         state.useSpace = avail.useSpace;
         state.hasAlt = avail.hasAlt;
 
         const color = state.hasPop ? COLOR_ORANGE : state.hasAlt ? COLOR_BLUE : "";
-        injPop.style.color = color;
+        if (injPop) injPop.style.color = color;
         if (injBm) injBm.style.color = color;
 
         if (saved && (state.hasPop || state.hasAlt)) {
@@ -992,14 +1625,9 @@
         }
     }
 
-    if (!window.__mashiroRouteBound) {
-        window.__mashiroRouteBound = true;
-        const onRoute = () => setTimeout(() => {
-            if (!/\/tags\/.+\/(?:illustrations|manga|artworks)/.test(location.pathname)) {
-                if (state.view || document.querySelector(`.${CLS_HIDDEN}`)) exitView(false);
-                state.lastUrl = location.href;
-            }
-        }, 60);
+    if (!window.__pixivsortRouteBound) {
+        window.__pixivsortRouteBound = true;
+        const onRoute = () => setTimeout(init, 60);
         for (const method of ["pushState", "replaceState"]) {
             const orig = history[method];
             history[method] = function (...args) {
@@ -1009,6 +1637,11 @@
             };
         }
         window.addEventListener("popstate", onRoute);
+        setInterval(() => {
+            if (location.href !== state.lastUrl || (!parseRoute() && (state.view || document.querySelector(`.${CLS_HIDDEN}`)))) {
+                init();
+            }
+        }, 800);
     }
 
     init();
