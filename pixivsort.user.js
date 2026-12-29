@@ -115,6 +115,21 @@
 
 .mashiro-thumb-wrap { position: relative; }
 
+.mashiro-r18-badge {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 4;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: #ff4060;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.5;
+    pointer-events: none;
+}
+
 .mashiro-page-badge {
     position: absolute;
     top: 6px;
@@ -295,7 +310,7 @@
     const $id = id => document.getElementById(id);
     const isMobile = () => window.innerWidth <= 900;
     const persistKey = () => `pixivsort:view:${location.pathname}`;
-    const cacheKey = () => `pixivsort:cache:v3:${location.pathname}${location.search}`;
+    const cacheKey = () => `pixivsort:cache:v4:${location.pathname}${location.search}`;
     const suffixMatch = s => (s ? s.match(/(((10|30|5)0+)users入り)$/) : null);
     const langPrefix = () => (location.pathname.startsWith("/en/") ? "/en" : "");
 
@@ -614,7 +629,14 @@
                 a.classList.add("mashiro-thumb-wrap");
                 for (const el of [...a.querySelectorAll("div,span")]) {
                     if (el.contains(img) || !a.contains(el)) continue;
-                    if (el.querySelector("svg") || /^\d+$/.test((el.textContent || "").trim())) el.remove();
+                    const txt = (el.textContent || "").trim();
+                    if (el.querySelector("svg") || /^\d+$/.test(txt) || /^R-18G?$/i.test(txt)) el.remove();
+                }
+                if (item.xRestrict === 1 || item.xRestrict === 2) {
+                    const r18 = document.createElement("div");
+                    r18.className = "mashiro-r18-badge";
+                    r18.textContent = item.xRestrict === 2 ? "R-18G" : "R-18";
+                    a.appendChild(r18);
                 }
                 if (item.pageCount > 1) {
                     const badge = document.createElement("div");
@@ -696,6 +718,7 @@
             profileImageUrl: i.profileImageUrl || "",
             pageCount: Number(i.pageCount) || 1,
             illustType: Number(i.illustType) || 0,
+            xRestrict: Number(i.xRestrict) || 0,
             bookmarkData: i.bookmarkData ? { id: i.bookmarkData.id } : null
         };
     }
