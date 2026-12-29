@@ -451,15 +451,22 @@
 
     const state = (window.__pixivsort = window.__pixivsort || {
         mode: null, // "tag" | "artist" | "bookmarks"
+        route: null,
         grid: null,
         cardTpl: null,
         csrf: null,
         buckets: emptyBuckets(),
         itemMap: new Map(),
         seen: new Set(),
+        failedIds: new Set(),
         suffixState: emptySuffixState(),
         recoQueue: [],
         recoVisited: new Set(),
+        // Lazy pagination cursors for artist & bookmarks
+        artistIds: null,
+        artistIdx: 0,
+        listOffset: 0,
+        listDone: false,
         hasPop: false,
         hasAlt: false,
         useSpace: false,
@@ -475,8 +482,8 @@
         lastUrl: "",
         runId: 0,
         prefetchedAlt: null,
+        prefetched100: null,
         enriching: false,
-        enrichPaused: false,
         enrichDone: 0,
         enrichTotal: 0,
         rateLimitUntil: 0
@@ -489,9 +496,11 @@
     const suffixMatch = s => (s ? s.match(/(((10|30|5)0+)users入り)$/) : null);
     const langPrefix = () => (location.pathname.startsWith("/en/") ? "/en" : "");
 
-    // ---- IndexedDB Count Cache (shared across tabs, 7-day TTL) ----
+    // ---- IndexedDB Count Cache (batched writes, shared across tabs, 7-day TTL) ----
     const memCounts = new Map();
+    const pendingWrites = [];
     let idbPromise = null;
+    let flushTimer = null;
 
     function openCountDB() {
         if (idbPromise) return idbPromise;
@@ -548,25 +557,32 @@
         });
     }
 
-    async function idbPut(rec) {
-        memCounts.set(rec.id, rec);
+    async function flushCountWrites() {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+        if (!pendingWrites.length) return;
+        const batch = pendingWrites.splice(0, pendingWrites.length);
         const db = await openCountDB();
         if (!db) return;
         try {
             const tx = db.transaction("counts", "readwrite");
-            tx.objectStore("counts").put(rec);
+            const store = tx.objectStore("counts");
+            for (const rec of batch) store.put(rec);
         } catch {}
+    }
+
+    function idbPutQueued(rec) {
+        memCounts.set(rec.id, rec);
+        pendingWrites.push(rec);
+        if (pendingWrites.length >= 12) flushCountWrites();
+        else if (!flushTimer) flushTimer = setTimeout(flushCountWrites, 1500);
     }
 
     // ---- Route Detection ----
     function parseRoute() {
         const p = location.pathname.replace(/^\/en(?=\/)/, "");
-        if (/^\/tags\/.+\/(?:illustrations|manga|artworks)\/?$/.test(p)) {
-            return { mode: "tag" };
-        }
-        if (isMobile() && /^\/tags\/[^/?#]+\/?$/.test(p)) {
-            return { mode: "tag" };
-        }
+        if (/^\/tags\/.+\/(?:illustrations|manga|artworks)\/?$/.test(p)) return { mode: "tag" };
+        if (isMobile() && /^\/tags\/[^/?#]+\/?$/.test(p)) return { mode: "tag" };
         const bm = p.match(/^\/users\/(\d+)\/bookmarks\/artworks(?:\/([^/?#]+))?\/?$/);
         if (bm) {
             return {
@@ -953,15 +969,15 @@
             const img = a.querySelector("img");
             if (img) {
                 img.removeAttribute("srcset");
+                img.loading = "lazy";
+                img.decoding = "async";
                 img.src = item.url;
                 img.alt = item.alt || item.title;
                 a.classList.add("mashiro-thumb-wrap");
                 for (const el of [...a.querySelectorAll("div,span")]) {
                     if (el.contains(img) || !a.contains(el)) continue;
                     const txt = (el.textContent || "").trim();
-                    if (el.querySelector("svg") || /^\d+$/.test(txt) || /^R-18G?$/i.test(txt)) {
-                        el.remove();
-                    }
+                    if (el.querySelector("svg") || /^\d+$/.test(txt) || /^R-18G?$/i.test(txt)) el.remove();
                 }
                 if (item.xRestrict === 1 || item.xRestrict === 2) {
                     const r18 = document.createElement("div");
@@ -997,6 +1013,8 @@
             const img = a.querySelector("img");
             if (img && item.profileImageUrl) {
                 img.removeAttribute("srcset");
+                img.loading = "lazy";
+                img.decoding = "async";
                 img.src = item.profileImageUrl;
                 img.alt = item.userName;
             } else if (!img && (a.textContent || "").trim()) {
@@ -1048,10 +1066,9 @@
         const out = [];
         for (const k of activeBuckets()) {
             const arr = state.buckets[k];
-            if (arr.length) {
-                for (const item of arr) {
-                    if (passesFilters(item)) out.push(item);
-                }
+            if (!arr.length) continue;
+            for (const item of arr) {
+                if (passesFilters(item)) out.push(item);
             }
         }
         out.sort((a, b) => scoreItem(b) - scoreItem(a));
@@ -1059,7 +1076,7 @@
     }
 
     function hasMore() {
-        if (state.mode !== "tag") return false;
+        if (state.mode === "artist" || state.mode === "bookmarks") return !state.listDone;
         if (state.hasPop && activeSuffixes().some(s => !state.suffixState[s].done && state.suffixState[s].nextPage <= MAX_PAGES)) {
             return true;
         }
@@ -1142,7 +1159,7 @@
         return true;
     }
 
-    function scheduleRender(delay = 120) {
+    function scheduleRender(delay = 140) {
         if (!state.firstPainted) {
             state.firstPainted = true;
             requestAnimationFrame(() => state.view && renderPage(false));
@@ -1155,7 +1172,7 @@
         }, delay);
     }
 
-    // ---- Fast Progressive Count Enricher (Rate-Limit Safe) ----
+    // ---- Rate-Limit-Safe Progressive Count Enricher ----
     function updateStatusText() {
         const el = document.querySelector(`#${ID_TOOLBAR} .mashiro-status`);
         const btn = document.querySelector(`#${ID_TOOLBAR} .mashiro-count-btn`);
@@ -1182,7 +1199,7 @@
         const ordered = getOrdered();
         const start = (state.page - 1) * PAGE_SIZE;
         const pageItems = ordered.slice(start, start + PAGE_SIZE);
-        const uncounted = pageItems.filter(x => x.b == null);
+        const uncounted = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
 
         // Always hydrate from IndexedDB first (instant, zero network requests)
         if (uncounted.length) {
@@ -1202,8 +1219,7 @@
             if (hydrated) renderPage(false);
         }
 
-        // On Tag pages in Bookmarks mode, skip automatic network counting to avoid rate limits
-        // (users入り already orders them; user can click "Count page" or switch to Likes/Views)
+        // On Tag pages in Bookmarks mode, skip automatic network counting (users入り already ranks them)
         if (auto && state.mode === "tag" && state.metric === "bookmarks") {
             updateStatusText();
             return;
@@ -1214,14 +1230,13 @@
             return;
         }
 
-        const queue = pageItems.filter(x => x.b == null);
+        const queue = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
         if (!queue.length) {
             updateStatusText();
             return;
         }
 
         state.enriching = true;
-        state.enrichPaused = false;
         state.enrichDone = 0;
         state.enrichTotal = queue.length;
         updateStatusText();
@@ -1261,17 +1276,19 @@
                                 item.b = rec.b;
                                 item.l = rec.l;
                                 item.v = rec.v;
-                                idbPut(rec);
+                                idbPutQueued(rec);
                                 updateCardBadgeInPlace(item);
+                            } else {
+                                state.failedIds.add(item.id);
                             }
                             state.enrichDone++;
                         })
                         .catch(err => {
                             if (err?.status === 429) {
                                 aborted = true;
-                                state.enrichPaused = true;
                                 state.rateLimitUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
                             } else {
+                                state.failedIds.add(item.id);
                                 state.enrichDone++;
                             }
                         })
@@ -1289,6 +1306,7 @@
             pump();
         });
 
+        flushCountWrites();
         state.enriching = false;
         if (runId === state.runId && state.view) {
             renderPage(false);
@@ -1296,7 +1314,7 @@
         }
     }
 
-    // ---- Toolbar & Alignment ----
+    // ---- Persistent Toolbar (built once, updated in place) ----
     function alignBars() {
         if (isMobile()) return;
         const grid = $id(ID_GRID) || state.grid;
@@ -1316,107 +1334,104 @@
         window.addEventListener("resize", () => alignBars());
     }
 
-    function makeSelect(options, current, onChange) {
+    function makeSelect(key, options, onChange) {
         const sel = document.createElement("select");
-        sel.className = "mashiro-select" + (current !== "all" ? " mashiro-filter-on" : "");
+        sel.className = "mashiro-select";
+        sel.dataset.filterKey = key;
         for (const [val, label] of options) {
             const opt = document.createElement("option");
             opt.value = val;
             opt.textContent = label;
-            if (val === current) opt.selected = true;
             sel.appendChild(opt);
         }
         sel.onchange = () => onChange(sel.value);
         return sel;
     }
 
-    function renderToolbar() {
+    function ensureToolbar() {
         const grid = $id(ID_GRID);
         let bar = $id(ID_TOOLBAR);
         if (!state.view || !grid) {
             bar?.remove();
             return;
         }
+
         if (!bar) {
             bar = document.createElement("div");
             bar.id = ID_TOOLBAR;
-            grid.insertAdjacentElement("beforebegin", bar);
-        }
-        bar.innerHTML = "";
 
-        // Row 1: Sort metric + Filters + Status
-        const row1 = document.createElement("div");
-        row1.className = "mashiro-toolbar-row";
+            const row1 = document.createElement("div");
+            row1.className = "mashiro-toolbar-row";
 
-        const seg = document.createElement("div");
-        seg.className = "mashiro-seg";
-        for (const [m, label] of [["bookmarks", "Bookmarks"], ["likes", "Likes"], ["views", "Views"]]) {
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "mashiro-seg-btn" + (state.metric === m ? " mashiro-seg-active" : "");
-            btn.textContent = label;
-            btn.onclick = () => {
-                if (state.metric === m) return;
-                state.metric = m;
-                state.page = 1;
-                saveView(state.view, state.bmMin);
-                renderPage(false);
-                enrichCounts(state.runId);
-            };
-            seg.appendChild(btn);
-        }
-        row1.appendChild(seg);
+            const seg = document.createElement("div");
+            seg.className = "mashiro-seg";
+            for (const [m, label] of [["bookmarks", "Bookmarks"], ["likes", "Likes"], ["views", "Views"]]) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "mashiro-seg-btn";
+                btn.dataset.metric = m;
+                btn.textContent = label;
+                btn.onclick = () => {
+                    if (state.metric === m) return;
+                    state.metric = m;
+                    state.page = 1;
+                    saveView(state.view, state.bmMin);
+                    renderPage(false);
+                    enrichCounts(state.runId, true);
+                };
+                seg.appendChild(btn);
+            }
+            row1.appendChild(seg);
 
-        row1.appendChild(
-            makeSelect(
-                [["all", "Rating: All"], ["safe", "Safe"], ["r18", "R-18"]],
-                state.filters.rating,
-                v => { state.filters.rating = v; state.page = 1; renderPage(false); }
-            )
-        );
-        row1.appendChild(
-            makeSelect(
-                [["all", "Ratio: All"], ["landscape", "Landscape"], ["portrait", "Portrait"], ["square", "Square"]],
-                state.filters.ratio,
-                v => { state.filters.ratio = v; state.page = 1; renderPage(false); }
-            )
-        );
-        row1.appendChild(
-            makeSelect(
-                [["all", "AI: All"], ["no_ai", "No AI"], ["ai_only", "AI Only"]],
-                state.filters.ai,
-                v => { state.filters.ai = v; state.page = 1; renderPage(false); }
-            )
-        );
-        row1.appendChild(
-            makeSelect(
-                [["all", "Type: All"], ["illust", "Illust"], ["manga", "Manga"], ["ugoira", "Ugoira"]],
-                state.filters.type,
-                v => { state.filters.type = v; state.page = 1; renderPage(false); }
-            )
-        );
+            row1.appendChild(
+                makeSelect("rating", [["all", "Rating: All"], ["safe", "Safe"], ["r18", "R-18"]], v => {
+                    state.filters.rating = v;
+                    state.page = 1;
+                    renderPage(false);
+                })
+            );
+            row1.appendChild(
+                makeSelect("ratio", [["all", "Ratio: All"], ["landscape", "Landscape"], ["portrait", "Portrait"], ["square", "Square"]], v => {
+                    state.filters.ratio = v;
+                    state.page = 1;
+                    renderPage(false);
+                })
+            );
+            row1.appendChild(
+                makeSelect("ai", [["all", "AI: All"], ["no_ai", "No AI"], ["ai_only", "AI Only"]], v => {
+                    state.filters.ai = v;
+                    state.page = 1;
+                    renderPage(false);
+                })
+            );
+            row1.appendChild(
+                makeSelect("type", [["all", "Type: All"], ["illust", "Illust"], ["manga", "Manga"], ["ugoira", "Ugoira"]], v => {
+                    state.filters.type = v;
+                    state.page = 1;
+                    renderPage(false);
+                })
+            );
 
-        const countBtn = document.createElement("button");
-        countBtn.type = "button";
-        countBtn.className = "mashiro-count-btn";
-        countBtn.textContent = "Count page";
-        countBtn.title = "Fetch exact bookmarks, likes & views for this page";
-        countBtn.onclick = () => enrichCounts(state.runId, false);
-        row1.appendChild(countBtn);
+            const countBtn = document.createElement("button");
+            countBtn.type = "button";
+            countBtn.className = "mashiro-count-btn";
+            countBtn.textContent = "Count page";
+            countBtn.title = "Fetch exact bookmarks, likes & views for this page";
+            countBtn.onclick = () => enrichCounts(state.runId, false);
+            row1.appendChild(countBtn);
 
-        const status = document.createElement("span");
-        status.className = "mashiro-status";
-        row1.appendChild(status);
-        bar.appendChild(row1);
+            const status = document.createElement("span");
+            status.className = "mashiro-status";
+            row1.appendChild(status);
+            bar.appendChild(row1);
 
-        // Row 2: Bookmarked tier pills (Tag pages in Bookmarked mode)
-        if (state.mode === "tag" && state.view === "bookmarked") {
             const bmRow = document.createElement("div");
             bmRow.id = ID_BM_BAR;
             for (const [label, val] of BM_THRESHOLDS) {
                 const btn = document.createElement("button");
                 btn.type = "button";
-                btn.className = "mashiro-bm-pill" + (state.bmMin === val ? " mashiro-bm-pill-active" : "");
+                btn.className = "mashiro-bm-pill";
+                btn.dataset.val = String(val);
                 btn.textContent = label;
                 btn.onclick = async () => {
                     state.bmMin = val;
@@ -1431,26 +1446,42 @@
                     if (needed.length) {
                         const filters = getUrlFilters();
                         await Promise.allSettled(
-                            needed.map(async s => {
-                                for (let k = 0; k < 2 && runId === state.runId && state.view === "bookmarked" && !state.suffixState[s].done; k++) {
-                                    await fetchSuffixPage(query, s, runId, filters);
-                                }
-                            })
+                            needed.slice(0, 3).map(s => fetchSuffixPage(query, s, runId, filters))
                         );
                         if (runId === state.runId && state.view === "bookmarked") {
                             renderPage(false, false);
                             if (state.seen.size > 0) saveCache();
-                            enrichCounts(runId);
+                            enrichCounts(runId, true);
                         }
                     } else {
-                        enrichCounts(runId);
+                        enrichCounts(runId, true);
                     }
                 };
                 bmRow.appendChild(btn);
             }
             bar.appendChild(bmRow);
+            grid.insertAdjacentElement("beforebegin", bar);
         }
 
+        // Sync active states in place without recreating DOM
+        bar.querySelectorAll(".mashiro-seg-btn").forEach(b =>
+            b.classList.toggle("mashiro-seg-active", b.dataset.metric === state.metric)
+        );
+        bar.querySelectorAll(".mashiro-select").forEach(s => {
+            const val = state.filters[s.dataset.filterKey] || "all";
+            if (s.value !== val) s.value = val;
+            s.classList.toggle("mashiro-filter-on", val !== "all");
+        });
+        const bmRow = $id(ID_BM_BAR);
+        if (bmRow) {
+            const showBm = state.mode === "tag" && state.view === "bookmarked";
+            bmRow.style.display = showBm ? "flex" : "none";
+            if (showBm) {
+                bmRow.querySelectorAll(".mashiro-bm-pill").forEach(b =>
+                    b.classList.toggle("mashiro-bm-pill-active", Number(b.dataset.val) === state.bmMin)
+                );
+            }
+        }
         updateStatusText();
         requestAnimationFrame(alignBars);
     }
@@ -1506,7 +1537,7 @@
     function renderPage(scroll = false, forceLoading = false) {
         const grid = $id(ID_GRID);
         if (!grid) return;
-        renderToolbar();
+        ensureToolbar();
 
         const ordered = getOrdered();
         const totalPages = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
@@ -1545,9 +1576,7 @@
                 grid.insertAdjacentElement("afterend", empty);
             }
             const loading = forceLoading || state.fetching || activeSuffixes().some(s => state.suffixState[s]?.loading);
-            empty.textContent = loading
-                ? "Loading artworks..."
-                : "No artworks match the current filters.";
+            empty.textContent = loading ? "Loading artworks..." : "No artworks match the current filters.";
         } else {
             empty?.remove();
         }
@@ -1564,25 +1593,28 @@
     async function goToPage(target) {
         if (!state.view || target < 1) return;
         const runId = state.runId;
-        const query = getQuery();
         const pages = Math.max(1, Math.ceil(getOrdered().length / PAGE_SIZE));
 
         if (target > pages && hasMore()) {
-            await fetchBatch(query, runId, 2);
+            if (state.mode === "artist") await fetchArtistMore(state.route, runId, 3);
+            else if (state.mode === "bookmarks") await fetchBookmarksMore(state.route, runId, 3);
+            else await fetchTagWave(getQuery(), runId, (target + 1) * PAGE_SIZE);
             if (runId !== state.runId || !state.view) return;
         }
 
         const updated = Math.max(1, Math.ceil(getOrdered().length / PAGE_SIZE));
         state.page = Math.min(target, updated);
         renderPage(true);
-        enrichCounts(runId);
+        enrichCounts(runId, true);
 
-        if (state.page >= updated - 1 && hasMore()) {
-            fetchBatch(query, runId, 2);
+        if (state.page >= updated && hasMore()) {
+            if (state.mode === "artist") fetchArtistMore(state.route, runId, 2);
+            else if (state.mode === "bookmarks") fetchBookmarksMore(state.route, runId, 2);
+            else fetchTagWave(getQuery(), runId, (state.page + 1) * PAGE_SIZE);
         }
     }
 
-    // ---- Tag Page Fetchers ----
+    // ---- Progressive Top-Down Tag Fetcher (3 requests instead of 18+) ----
     async function fetchSuffixPage(query, suffix, runId, filters) {
         const info = state.suffixState[suffix];
         if (!info || info.done || info.loading || info.nextPage > MAX_PAGES || runId !== state.runId || !state.view) return;
@@ -1590,7 +1622,13 @@
         info.loading = true;
         const p = info.nextPage;
         try {
-            const data = await fetchJson(suffixUrl(query, suffix, p, state.useSpace));
+            let data;
+            if (suffix === "100" && p === 1 && state.prefetched100) {
+                data = state.prefetched100;
+                state.prefetched100 = null;
+            } else {
+                data = await fetchJson(suffixUrl(query, suffix, p, state.useSpace));
+            }
             if (runId !== state.runId || !state.view) return;
             const arr = data?.body?.illustManga?.data || [];
             arr.forEach(i => collect(i, suffix, runId, false, filters));
@@ -1603,7 +1641,7 @@
         }
     }
 
-    async function fetchRecoWave(query, runId, filters, maxSeeds = 6) {
+    async function fetchRecoWave(query, runId, filters, maxSeeds = 4) {
         const tasks = [];
         while (state.recoQueue.length && tasks.length < maxSeeds) {
             const id = state.recoQueue.shift();
@@ -1626,36 +1664,35 @@
         await Promise.allSettled(tasks);
     }
 
-    async function fetchBatch(query, runId, pagesPerSuffix = 2) {
+    async function fetchTagWave(query, runId, targetCount = 120) {
         if (state.fetching || runId !== state.runId || !state.view) return;
         state.fetching = true;
         const filters = getUrlFilters();
 
         try {
-            const tasks = [];
             if (state.hasPop) {
-                const active = activeSuffixes().filter(s => !state.suffixState[s].done);
-                const targets = state.seen.size === 0 ? active : active.slice(0, 4);
-                for (const s of targets) {
-                    tasks.push(
-                        (async () => {
-                            for (let k = 0; k < pagesPerSuffix && runId === state.runId && state.view && !state.suffixState[s].done; k++) {
-                                await fetchSuffixPage(query, s, runId, filters);
-                            }
-                        })()
-                    );
+                // Fetch top-down in waves of 3 tiers, stopping once we have enough for current + next page
+                while (runId === state.runId && state.view && getOrdered().length < targetCount) {
+                    const active = activeSuffixes().filter(s => !state.suffixState[s].done);
+                    if (!active.length) break;
+                    const wave = active.slice(0, 3);
+                    await Promise.allSettled(wave.map(s => fetchSuffixPage(query, s, runId, filters)));
                 }
             }
-            if (state.view === "popular" && state.hasAlt && state.recoQueue.length) {
-                tasks.push(fetchRecoWave(query, runId, filters, 6));
+            // Only use recommendations if users入り isn't available or returned very few items
+            if (state.view === "popular" && state.hasAlt && (!state.hasPop || getOrdered().length < PAGE_SIZE)) {
+                if (!state.recoVisited.size && !state.recoQueue.length) {
+                    await fetchInitialAlt(query, runId);
+                } else if (state.recoQueue.length) {
+                    await fetchRecoWave(query, runId, filters, 4);
+                }
             }
-            await Promise.allSettled(tasks);
         } finally {
             state.fetching = false;
             if (runId === state.runId && state.view) {
                 renderPage(false);
                 if (state.seen.size > 0) saveCache();
-                enrichCounts(runId);
+                enrichCounts(runId, true);
             }
         }
     }
@@ -1672,45 +1709,55 @@
                 collect(i, null, runId, state.view === "popular", filters);
                 if (i.id && !state.recoVisited.has(String(i.id))) state.recoQueue.push(String(i.id));
             }
-            if (state.recoQueue.length) await fetchRecoWave(query, runId, filters, 6);
+            if (state.recoQueue.length) await fetchRecoWave(query, runId, filters, 4);
         } catch {}
     }
 
-    // ---- Artist & Bookmarks Page Fetchers ----
-    async function fetchArtistWorks(route, runId) {
+    // ---- Lazy Artist & Bookmarks Fetchers (3 batches of 48 at a time) ----
+    async function fetchArtistMore(route, runId, batches = 3) {
+        if (state.fetching || state.listDone || runId !== state.runId || !state.view) return;
         state.fetching = true;
         try {
             if (route.tag) {
                 const cat = route.sub === "manga" ? "manga" : "illusts";
-                for (let offset = 0; offset < 600 && runId === state.runId && state.view; offset += 48) {
-                    const url = `https://www.pixiv.net/ajax/user/${route.uid}/${cat}/tag?tag=${encodeURIComponent(route.tag)}&offset=${offset}&limit=48&lang=en`;
+                for (let b = 0; b < batches && runId === state.runId && state.view && !state.listDone; b++) {
+                    const url = `https://www.pixiv.net/ajax/user/${route.uid}/${cat}/tag?tag=${encodeURIComponent(route.tag)}&offset=${state.listOffset}&limit=48&lang=en`;
                     const data = await fetchJson(url);
                     const works = data?.body?.works || [];
                     works.forEach(i => collect(i, null, runId, true, {}));
-                    if (works.length < 48) break;
+                    state.listOffset += works.length;
+                    if (works.length < 48) state.listDone = true;
                 }
             } else {
-                const all = await fetchJson(`https://www.pixiv.net/ajax/user/${route.uid}/profile/all?lang=en`);
-                if (runId !== state.runId || !state.view) return;
-                const body = all?.body || {};
-                const ids = [];
-                if (route.sub !== "manga" && body.illusts && typeof body.illusts === "object") {
-                    ids.push(...Object.keys(body.illusts));
+                if (!state.artistIds) {
+                    const all = await fetchJson(`https://www.pixiv.net/ajax/user/${route.uid}/profile/all?lang=en`);
+                    if (runId !== state.runId || !state.view) return;
+                    const body = all?.body || {};
+                    const ids = [];
+                    if (route.sub !== "manga" && body.illusts && typeof body.illusts === "object") {
+                        ids.push(...Object.keys(body.illusts));
+                    }
+                    if (route.sub !== "illustrations" && body.manga && typeof body.manga === "object") {
+                        ids.push(...Object.keys(body.manga));
+                    }
+                    ids.sort((a, b) => Number(b) - Number(a));
+                    state.artistIds = ids;
+                    state.artistIdx = 0;
                 }
-                if (route.sub !== "illustrations" && body.manga && typeof body.manga === "object") {
-                    ids.push(...Object.keys(body.manga));
-                }
-                ids.sort((a, b) => Number(b) - Number(a));
-                const limited = ids.slice(0, 600);
-                for (let i = 0; i < limited.length && runId === state.runId && state.view; i += 48) {
-                    const chunk = limited.slice(i, i + 48);
+                for (let b = 0; b < batches && runId === state.runId && state.view; b++) {
+                    const chunk = state.artistIds.slice(state.artistIdx, state.artistIdx + 48);
+                    if (!chunk.length) {
+                        state.listDone = true;
+                        break;
+                    }
+                    state.artistIdx += chunk.length;
                     const qs = chunk.map(id => `ids[]=${encodeURIComponent(id)}`).join("&");
                     const data = await fetchJson(
                         `https://www.pixiv.net/ajax/user/${route.uid}/profile/illusts?${qs}&work_category=illustManga&is_first_page=1&lang=en`
                     );
                     if (runId !== state.runId || !state.view) return;
-                    const works = Object.values(data?.body?.works || {});
-                    works.forEach(w => collect(w, null, runId, true, {}));
+                    Object.values(data?.body?.works || {}).forEach(w => collect(w, null, runId, true, {}));
+                    if (state.artistIdx >= state.artistIds.length) state.listDone = true;
                 }
             }
         } catch (err) {
@@ -1719,21 +1766,23 @@
             state.fetching = false;
             if (runId === state.runId && state.view) {
                 renderPage(false);
-                enrichCounts(runId);
+                enrichCounts(runId, true);
             }
         }
     }
 
-    async function fetchBookmarksWorks(route, runId) {
+    async function fetchBookmarksMore(route, runId, batches = 3) {
+        if (state.fetching || state.listDone || runId !== state.runId || !state.view) return;
         state.fetching = true;
         try {
-            for (let offset = 0; offset < 600 && runId === state.runId && state.view; offset += 48) {
-                const url = `https://www.pixiv.net/ajax/user/${route.uid}/illusts/bookmarks?tag=${encodeURIComponent(route.tag)}&offset=${offset}&limit=48&rest=${route.rest}&lang=en`;
+            for (let b = 0; b < batches && runId === state.runId && state.view && !state.listDone; b++) {
+                const url = `https://www.pixiv.net/ajax/user/${route.uid}/illusts/bookmarks?tag=${encodeURIComponent(route.tag)}&offset=${state.listOffset}&limit=48&rest=${route.rest}&lang=en`;
                 const data = await fetchJson(url);
                 if (runId !== state.runId || !state.view) return;
                 const works = data?.body?.works || [];
                 works.forEach(w => collect(w, null, runId, true, {}));
-                if (works.length < 48) break;
+                state.listOffset += works.length;
+                if (works.length < 48) state.listDone = true;
             }
         } catch (err) {
             console.warn("[PixivSort] Bookmarks fetch failed:", err);
@@ -1741,7 +1790,7 @@
             state.fetching = false;
             if (runId === state.runId && state.view) {
                 renderPage(false);
-                enrichCounts(runId);
+                enrichCounts(runId, true);
             }
         }
     }
@@ -1791,11 +1840,14 @@
         state.suffixState = emptySuffixState();
         state.recoQueue = [];
         state.recoVisited = new Set();
+        state.artistIds = null;
+        state.artistIdx = 0;
+        state.listOffset = 0;
+        state.listDone = false;
         state.page = 1;
         state.fetching = false;
         state.firstPainted = false;
         state.enriching = false;
-        state.enrichPaused = false;
         state.enrichDone = 0;
         state.enrichTotal = 0;
     }
@@ -1844,7 +1896,7 @@
             existing.classList.remove(CLS_HIDDEN);
             saveView(view, state.bmMin);
             renderPage(false);
-            enrichCounts(state.runId);
+            enrichCounts(state.runId, true);
             return;
         }
 
@@ -1853,6 +1905,7 @@
         const runId = ++state.runId;
         resetData();
         state.mode = route.mode;
+        state.route = route;
         state.view = view;
         state.bmMin = view === "bookmarked" ? bmMin : 0;
         state.isManga = location.href.includes("/manga");
@@ -1860,15 +1913,15 @@
 
         mountGrid();
         hideOriginal();
-        renderToolbar();
+        ensureToolbar();
         syncButtonStates();
 
         if (route.mode === "artist") {
-            await fetchArtistWorks(route, runId);
+            await fetchArtistMore(route, runId, 3);
             return;
         }
         if (route.mode === "bookmarks") {
-            await fetchBookmarksWorks(route, runId);
+            await fetchBookmarksMore(route, runId, 3);
             return;
         }
 
@@ -1876,22 +1929,12 @@
         if (cached && hydrateCache(cached)) {
             state.firstPainted = true;
             renderPage(false);
-            enrichCounts(runId);
+            enrichCounts(runId, true);
         }
 
         const query = getQuery();
         if (!query) return;
-
-        const tasks = [];
-        if (state.hasPop) tasks.push(fetchBatch(query, runId, 2));
-        if (state.hasAlt) tasks.push(fetchInitialAlt(query, runId));
-        await Promise.allSettled(tasks);
-
-        if (runId === state.runId && state.view === view) {
-            renderPage(false);
-            if (state.seen.size > 0) saveCache();
-            enrichCounts(runId);
-        }
+        await fetchTagWave(query, runId, PAGE_SIZE * 2);
     }
 
     function wireToggleBtn(btn, label, view) {
@@ -1941,17 +1984,26 @@
         return refs;
     }
 
+    // Smart availability check: 2 requests instead of 3 (only tries spaced fallback if direct is empty)
     async function checkAvailability(query) {
-        const [direct, spaced, alt] = await Promise.allSettled([
+        const [direct, alt] = await Promise.allSettled([
             fetchJson(suffixUrl(query, 100, 1, false)),
-            fetchJson(suffixUrl(query, 100, 1, true)),
             fetchJson(searchUrl(query))
         ]);
-        const dHas = direct.status === "fulfilled" && (direct.value?.body?.illustManga?.data?.length || 0) > 0;
-        const sHas = spaced.status === "fulfilled" && (spaced.value?.body?.illustManga?.data?.length || 0) > 0;
+        const dVal = direct.status === "fulfilled" ? direct.value : null;
+        const dHas = (dVal?.body?.illustManga?.data?.length || 0) > 0;
+        let sHas = false;
+        let sVal = null;
+        if (!dHas) {
+            try {
+                sVal = await fetchJson(suffixUrl(query, 100, 1, true));
+                sHas = (sVal?.body?.illustManga?.data?.length || 0) > 0;
+            } catch {}
+        }
         const altData = alt.status === "fulfilled" ? alt.value : null;
         const aHas = Boolean(altData?.body?.popular?.permanent?.length || altData?.body?.popular?.recent?.length);
         state.prefetchedAlt = altData;
+        state.prefetched100 = dHas ? dVal : sHas ? sVal : null;
         return { hasPop: dHas || sHas, useSpace: !dHas && sHas, hasAlt: aHas };
     }
 
@@ -1966,6 +2018,7 @@
         if (state.lastUrl === location.href && $id(ID_POP)) return;
         state.lastUrl = location.href;
         state.mode = route.mode;
+        state.route = route;
         state.filters = defaultFilters();
 
         exitView(false);
@@ -1975,18 +2028,14 @@
         const saved = loadView();
         if (saved?.metric) state.metric = saved.metric;
 
-        // Artist & Bookmarks pages
         if (route.mode === "artist" || route.mode === "bookmarks") {
             const grid = await waitFor(captureGrid, 10000);
             if (!grid || initId !== state.runId) return;
             injectActionBar(grid, [[ID_POP, "Sort by Popular", "popular"]]);
-            if (saved?.view === "popular") {
-                await enterView("popular", 0);
-            }
+            if (saved?.view === "popular") await enterView("popular", 0);
             return;
         }
 
-        // Tag page
         const query = getQuery();
         if (!query) return;
 
@@ -2056,10 +2105,8 @@
         }
         window.addEventListener("popstate", onRoute);
         setInterval(() => {
-            if (location.href !== state.lastUrl || (!parseRoute() && (state.view || document.querySelector(`.${CLS_HIDDEN}`)))) {
-                init();
-            }
-        }, 800);
+            if (location.href !== state.lastUrl) init();
+        }, 2000);
     }
 
     init();
