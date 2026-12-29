@@ -49,6 +49,9 @@
         artistIdx: 0,
         listOffset: 0,
         listDone: false,
+        searchPage: 1,
+        searchDone: false,
+        triedSpaced: false,
         hasPop: false,
         hasAlt: false,
         useSpace: false,
@@ -74,34 +77,95 @@
     const $id = id => document.getElementById(id);
     const isMobile = () => window.innerWidth <= 900;
     const persistKey = () => `pixivsort:view:${location.pathname}`;
-    const cacheKey = () => `pixivsort:cache:v5:${location.pathname}${location.search}`;
+    const cacheKey = () => `pixivsort:cache:v6:${location.pathname}${location.search}`;
     const suffixMatch = s => (s ? s.match(/(((10|30|5)0+)users入り)$/) : null);
     const langPrefix = () => (location.pathname.startsWith("/en/") ? "/en" : "");
+    const RANKING_TTL = 24 * 3600 * 1000;
 
-    // ---- IndexedDB Count Cache (batched writes, shared across tabs, 7-day TTL) ----
+    // ---- IndexedDB Cache (separate v1 DBs so open tabs never deadlock on upgrade) ----
     const memCounts = new Map();
+    const memRankings = new Map();
     const pendingWrites = [];
-    let idbPromise = null;
+    let countDbPromise = null;
+    let rankDbPromise = null;
     let flushTimer = null;
 
-    function openCountDB() {
-        if (idbPromise) return idbPromise;
-        idbPromise = new Promise(resolve => {
+    function openDBSafe(name, storeName, keyPath) {
+        return new Promise(resolve => {
+            let settled = false;
+            const done = val => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(t);
+                resolve(val);
+            };
+            const t = setTimeout(() => done(null), 1500);
             try {
-                const req = indexedDB.open("pixivsort_counts_v1", 1);
+                const req = indexedDB.open(name, 1);
                 req.onupgradeneeded = () => {
                     const db = req.result;
-                    if (!db.objectStoreNames.contains("counts")) {
-                        db.createObjectStore("counts", { keyPath: "id" });
+                    if (!db.objectStoreNames.contains(storeName)) {
+                        db.createObjectStore(storeName, { keyPath });
                     }
                 };
-                req.onsuccess = () => resolve(req.result);
+                req.onsuccess = () => {
+                    const db = req.result;
+                    db.onversionchange = () => db.close();
+                    done(db);
+                };
+                req.onerror = () => done(null);
+                req.onblocked = () => done(null);
+            } catch {
+                done(null);
+            }
+        });
+    }
+
+    function openCountDB() {
+        if (!countDbPromise) countDbPromise = openDBSafe("pixivsort_counts_v1", "counts", "id");
+        return countDbPromise;
+    }
+
+    function openRankingDB() {
+        if (!rankDbPromise) rankDbPromise = openDBSafe("pixivsort_rankings_v1", "rankings", "key");
+        return rankDbPromise;
+    }
+
+    async function idbGetRanking(key) {
+        const now = Date.now();
+        const mem = memRankings.get(key);
+        if (mem && now - mem.ts <= RANKING_TTL) return mem.items;
+        const db = await openRankingDB();
+        if (!db) return null;
+        return new Promise(resolve => {
+            try {
+                const tx = db.transaction("rankings", "readonly");
+                const req = tx.objectStore("rankings").get(key);
+                req.onsuccess = () => {
+                    const r = req.result;
+                    if (r && now - (r.ts || 0) <= RANKING_TTL && Array.isArray(r.items)) {
+                        memRankings.set(key, r);
+                        resolve(r.items);
+                    } else {
+                        resolve(null);
+                    }
+                };
                 req.onerror = () => resolve(null);
             } catch {
                 resolve(null);
             }
         });
-        return idbPromise;
+    }
+
+    async function idbPutRanking(key, items) {
+        const rec = { key, ts: Date.now(), items };
+        memRankings.set(key, rec);
+        const db = await openRankingDB();
+        if (!db) return;
+        try {
+            const tx = db.transaction("rankings", "readwrite");
+            tx.objectStore("rankings").put(rec);
+        } catch {}
     }
 
     async function idbGetMany(ids) {
@@ -337,7 +401,10 @@
         params.set("order", "date");
         params.set("p", String(page));
         params.set("lang", "en");
-        if (!params.has("mode")) params.set("mode", "all");
+        if (state.filters.rating === "r18") params.set("mode", "r18");
+        else if (state.filters.rating === "safe") params.set("mode", "safe");
+        else if (!params.has("mode")) params.set("mode", "all");
+        if (state.filters.ai === "no_ai") params.set("ai_type", "1");
         if (partial || !params.has("s_mode")) params.set("s_mode", "s_tag");
         if (!params.has("type")) params.set("type", "all");
         params.delete("csw");
@@ -692,7 +759,10 @@
         if (state.hasPop && activeSuffixes().some(s => !state.suffixState[s].done && state.suffixState[s].nextPage <= MAX_PAGES)) {
             return true;
         }
-        return state.view === "popular" && state.hasAlt && state.recoQueue.length > 0;
+        if (state.hasPop && !state.useSpace && !state.triedSpaced) return true;
+        if (state.view === "popular" && state.hasAlt && state.recoQueue.length > 0) return true;
+        if (state.view === "popular" && !state.searchDone && state.searchPage <= MAX_PAGES) return true;
+        return false;
     }
 
     function syncButtonStates() {
@@ -730,7 +800,9 @@
 
     function getUrlFilters() {
         const p = new URLSearchParams(location.search);
-        return { mode: p.get("mode") || "all", ai: p.get("ai_type") };
+        const mode = state.filters.rating !== "all" ? state.filters.rating : (p.get("mode") || "all");
+        const ai = state.filters.ai === "no_ai" ? "1" : p.get("ai_type");
+        return { mode, ai };
     }
 
     function collect(i, suffix, runId, allowUntagged, filters) {
@@ -787,11 +859,16 @@
     // ---- Rate-Limit-Safe Progressive Count Enricher ----
     function updateStatusText() {
         const el = document.querySelector(`#${ID_TOOLBAR} .mashiro-status`);
-        const btn = document.querySelector(`#${ID_TOOLBAR} .mashiro-count-btn`);
+        const btn = document.querySelector(`#${ID_TOOLBAR} .mashiro-count-btn:not(.mashiro-load-btn)`);
+        const loadBtn = document.querySelector(`#${ID_TOOLBAR} .mashiro-load-btn`);
         const rem = Math.ceil((state.rateLimitUntil - Date.now()) / 1000);
         const total = state.seen.size;
         const ranked = [...state.itemMap.values()].filter(x => x.b != null).length;
 
+        if (loadBtn) {
+            loadBtn.disabled = state.fetching || !hasMore();
+            loadBtn.textContent = state.fetching ? "Loading…" : "Load +180";
+        }
         if (btn) {
             if (state.enriching) {
                 btn.disabled = false;
@@ -810,6 +887,8 @@
             el.textContent = `Rate-limited — wait ${rem}s`;
         } else if (state.enriching) {
             el.textContent = `Counting ${state.enrichDone}/${state.enrichTotal}…`;
+        } else if (state.fetching) {
+            el.textContent = `Loading more (${total})…`;
         } else {
             el.textContent = ranked ? `${ranked}/${total} counted` : `${total} loaded`;
         }
@@ -1016,11 +1095,27 @@
             }
             row1.appendChild(seg);
 
+            const onServerFilterChange = () => {
+                state.page = 1;
+                if (state.mode === "tag") {
+                    state.suffixState = emptySuffixState();
+                    state.prefetched100 = null;
+                    state.searchPage = 1;
+                    state.searchDone = false;
+                    state.triedSpaced = false;
+                    state.rankingsDone = false;
+                    if (state.filters.rating === "r18") state.useSpace = true;
+                    renderPage(false, true);
+                    fetchTagWave(getQuery(), state.runId, PAGE_SIZE * 2);
+                } else {
+                    renderPage(false);
+                }
+            };
+
             row1.appendChild(
                 makeSelect("rating", [["all", "Rating: All"], ["safe", "Safe"], ["r18", "R-18"]], v => {
                     state.filters.rating = v;
-                    state.page = 1;
-                    renderPage(false);
+                    onServerFilterChange();
                 })
             );
             row1.appendChild(
@@ -1033,8 +1128,7 @@
             row1.appendChild(
                 makeSelect("ai", [["all", "AI: All"], ["no_ai", "No AI"], ["ai_only", "AI Only"]], v => {
                     state.filters.ai = v;
-                    state.page = 1;
-                    renderPage(false);
+                    onServerFilterChange();
                 })
             );
             row1.appendChild(
@@ -1044,6 +1138,20 @@
                     renderPage(false);
                 })
             );
+
+            const loadBtn = document.createElement("button");
+            loadBtn.type = "button";
+            loadBtn.className = "mashiro-count-btn mashiro-load-btn";
+            loadBtn.textContent = "Load +180";
+            loadBtn.title = "Fetch more artworks matching your current filters";
+            loadBtn.onclick = () => {
+                if (state.fetching || !hasMore()) return;
+                const runId = state.runId;
+                if (state.mode === "artist") fetchArtistMore(state.route, runId, 4);
+                else if (state.mode === "bookmarks") fetchBookmarksMore(state.route, runId, 4);
+                else fetchTagWave(getQuery(), runId, getOrdered().length + 180);
+            };
+            row1.appendChild(loadBtn);
 
             const countBtn = document.createElement("button");
             countBtn.type = "button";
@@ -1277,20 +1385,93 @@
         }
     }
 
+    // ---- Signal 2: Pixiv Rankings Cross-Match (cached 24h in IndexedDB) ----
+    function normalizeRankingWork(c, modeName) {
+        const isR18 = modeName.includes("r18") || Number(c.illust_content_type?.sexual || 0) > 0;
+        return {
+            id: String(c.illust_id),
+            userId: String(c.user_id || ""),
+            url: c.url || "",
+            title: c.title || "",
+            alt: c.title || "",
+            userName: c.user_name || "",
+            profileImageUrl: c.profile_img || "",
+            pageCount: Number(c.illust_page_count) || 1,
+            illustType: Number(c.illust_type) || 0,
+            xRestrict: isR18 ? 1 : 0,
+            width: Number(c.width) || 0,
+            height: Number(c.height) || 0,
+            aiType: 0,
+            tags: Array.isArray(c.tags) ? c.tags : [],
+            bookmarkData: c.is_bookmarked ? { id: "ok" } : null
+        };
+    }
+
+    async function loadRankingMode(modeName, content) {
+        const key = `${modeName}_${content}`;
+        const cached = await idbGetRanking(key);
+        if (cached) return cached;
+
+        const items = [];
+        try {
+            const data = await fetchJson(
+                `https://www.pixiv.net/ranking.php?mode=${modeName}&content=${content}&p=1&format=json`,
+                5000
+            );
+            for (const c of data?.contents || []) {
+                if (c?.illust_id) items.push(normalizeRankingWork(c, modeName));
+            }
+            if (items.length) idbPutRanking(key, items);
+        } catch {}
+        return items;
+    }
+
+    async function fetchRankingMatches(query, runId, filters) {
+        const qLower = query.toLowerCase();
+        const content = state.isManga ? "manga" : "illust";
+        const modes =
+            filters.mode === "r18"
+                ? ["daily_r18", "weekly_r18"]
+                : filters.mode === "safe"
+                  ? ["daily", "weekly"]
+                  : ["daily", "weekly", "daily_r18"];
+
+        const results = await Promise.allSettled(modes.map(m => loadRankingMode(m, content)));
+        if (runId !== state.runId || !state.view) return;
+
+        for (const res of results) {
+            if (res.status !== "fulfilled") continue;
+            for (const w of res.value) {
+                if (runId !== state.runId || !state.view) return;
+                if (!w.tags.some(t => t.toLowerCase() === qLower)) continue;
+                if (collect(w, null, runId, true, filters)) {
+                    const saved = state.itemMap.get(w.id);
+                    if (saved && saved.tier < 1000) saved.tier = 1000;
+                    if (!state.recoVisited.has(w.id)) state.recoQueue.push(w.id);
+                }
+            }
+        }
+    }
+
+    // ---- Signal 3: Recommendation Graph Crawling (works on untagged & R-18 popular works) ----
     async function fetchRecoWave(query, runId, filters, maxSeeds = 4) {
+        const qLower = query.toLowerCase();
         const tasks = [];
         while (state.recoQueue.length && tasks.length < maxSeeds) {
             const id = state.recoQueue.shift();
             if (state.recoVisited.has(id)) continue;
             state.recoVisited.add(id);
             tasks.push(
-                fetchJson(recoUrl(id))
+                fetchJson(recoUrl(id), 6000)
                     .then(data => {
                         if (runId !== state.runId || !state.view) return;
                         for (const i of data?.body?.illusts || []) {
-                            if (i.tags && !i.tags.includes(query)) continue;
-                            if (collect(i, null, runId, false, filters) && i.id && !state.recoVisited.has(String(i.id))) {
-                                state.recoQueue.push(String(i.id));
+                            if (Array.isArray(i.tags) && !i.tags.some(t => t.toLowerCase() === qLower)) continue;
+                            if (collect(i, null, runId, true, filters) && i.id) {
+                                const sid = String(i.id);
+                                const saved = state.itemMap.get(sid);
+                                if (saved && saved.tier < 500) saved.tier = 500;
+                                if (!state.recoVisited.has(sid)) state.recoQueue.push(sid);
                             }
                         }
                     })
@@ -1300,53 +1481,99 @@
         await Promise.allSettled(tasks);
     }
 
+    function seedRecoFromPreviewAndTop(query, runId, filters) {
+        if (state.prefetchedAlt) {
+            const data = state.prefetchedAlt;
+            state.prefetchedAlt = null;
+            for (const i of [...(data?.body?.popular?.permanent || []), ...(data?.body?.popular?.recent || [])]) {
+                if (runId !== state.runId || !state.view) return;
+                if (collect(i, null, runId, state.view === "popular", filters)) {
+                    const saved = state.itemMap.get(String(i.id));
+                    if (saved && saved.tier < 1000) saved.tier = 1000;
+                }
+                if (i.id && !state.recoVisited.has(String(i.id))) state.recoQueue.push(String(i.id));
+            }
+        }
+        if (state.recoQueue.length < 4) {
+            for (const item of getOrdered().slice(0, 6)) {
+                if (!state.recoVisited.has(item.id) && !state.recoQueue.includes(item.id)) {
+                    state.recoQueue.push(item.id);
+                }
+            }
+        }
+    }
+
     async function fetchTagWave(query, runId, targetCount = 120) {
         if (state.fetching || runId !== state.runId || !state.view) return;
         state.fetching = true;
+        updateStatusText();
         const filters = getUrlFilters();
 
         try {
+            // Run Rankings cross-match once per view/filter in parallel (capped at 3.5s so it never stalls Loading)
+            let rankP = Promise.resolve();
+            if (state.view === "popular" && !state.rankingsDone) {
+                state.rankingsDone = true;
+                rankP = Promise.race([
+                    fetchRankingMatches(query, runId, filters),
+                    new Promise(r => setTimeout(r, 3500))
+                ]);
+            }
+
             if (state.hasPop) {
-                // Fetch top-down in waves of 3 tiers, stopping once we have enough for current + next page
-                while (runId === state.runId && state.view && getOrdered().length < targetCount) {
-                    const active = activeSuffixes().filter(s => !state.suffixState[s].done);
+                let waves = 0;
+                // Fetch top-down in waves of 3 tiers, stopping once we hit targetCount or 6 waves
+                while (runId === state.runId && state.view && getOrdered().length < targetCount && waves < 6) {
+                    let active = activeSuffixes().filter(s => !state.suffixState[s].done);
+                    if (!active.length && !state.useSpace && !state.triedSpaced) {
+                        // Direct <tag>XXXXusers入り exhausted — switch to spaced <tag> XXXXusers入り
+                        state.useSpace = true;
+                        state.triedSpaced = true;
+                        state.suffixState = emptySuffixState();
+                        state.prefetched100 = null;
+                        active = activeSuffixes();
+                    }
                     if (!active.length) break;
+                    waves++;
                     const wave = active.slice(0, 3);
                     await Promise.allSettled(wave.map(s => fetchSuffixPage(query, s, runId, filters)));
                 }
             }
-            // Only use recommendations if users入り isn't available or returned very few items
-            if (state.view === "popular" && state.hasAlt && (!state.hasPop || getOrdered().length < PAGE_SIZE)) {
-                if (!state.recoVisited.size && !state.recoQueue.length) {
-                    await fetchInitialAlt(query, runId);
-                } else if (state.recoQueue.length) {
+
+            await rankP;
+
+            // Always run a recommendation wave on Popular mode to surface popular non-users入り & R-18 works
+            if (state.view === "popular" && runId === state.runId) {
+                seedRecoFromPreviewAndTop(query, runId, filters);
+                if (state.recoQueue.length) {
                     await fetchRecoWave(query, runId, filters, 4);
+                }
+            }
+
+            // Final fallback: pull regular Pixiv search pages (with mode=r18 / safe / all) so Load +180 & > never stall
+            if (state.view === "popular" && !state.searchDone && getOrdered().length < targetCount) {
+                let fetched = 0;
+                while (runId === state.runId && state.view && !state.searchDone && getOrdered().length < targetCount && fetched < 3 && state.searchPage <= MAX_PAGES) {
+                    fetched++;
+                    try {
+                        const data = await fetchJson(searchUrl(query, state.searchPage++, false));
+                        if (runId !== state.runId || !state.view) break;
+                        const arr = data?.body?.illustManga?.data || [];
+                        arr.forEach(i => collect(i, null, runId, true, filters));
+                        if (arr.length < 60) state.searchDone = true;
+                    } catch {
+                        state.searchDone = true;
+                    }
                 }
             }
         } finally {
             state.fetching = false;
             if (runId === state.runId && state.view) {
                 renderPage(false);
-                if (state.seen.size > 0) saveCache();
+                if (state.seen.size > 0 && state.filters.rating === "all" && state.filters.ai === "all") saveCache();
                 enrichCounts(runId, true);
             }
         }
-    }
-
-    async function fetchInitialAlt(query, runId) {
-        const filters = getUrlFilters();
-        try {
-            const data = state.prefetchedAlt || (await fetchJson(searchUrl(query)));
-            state.prefetchedAlt = null;
-            if (runId !== state.runId || !state.view) return;
-
-            for (const i of [...(data?.body?.popular?.permanent || []), ...(data?.body?.popular?.recent || [])]) {
-                if (runId !== state.runId || !state.view) return;
-                collect(i, null, runId, state.view === "popular", filters);
-                if (i.id && !state.recoVisited.has(String(i.id))) state.recoQueue.push(String(i.id));
-            }
-            if (state.recoQueue.length) await fetchRecoWave(query, runId, filters, 4);
-        } catch {}
     }
 
     // ---- Lazy Artist & Bookmarks Fetchers (3 batches of 48 at a time) ----
@@ -1480,6 +1707,10 @@
         state.artistIdx = 0;
         state.listOffset = 0;
         state.listDone = false;
+        state.searchPage = 1;
+        state.searchDone = false;
+        state.triedSpaced = false;
+        state.rankingsDone = false;
         state.page = 1;
         state.fetching = false;
         state.firstPainted = false;
@@ -1620,27 +1851,28 @@
         return refs;
     }
 
-    // Smart availability check: 2 requests instead of 3 (only tries spaced fallback if direct is empty)
+    // Smart availability check: tries spaced <tag> 100users入り whenever direct has < 15 results or mode=r18
     async function checkAvailability(query) {
         const [direct, alt] = await Promise.allSettled([
             fetchJson(suffixUrl(query, 100, 1, false)),
             fetchJson(searchUrl(query))
         ]);
         const dVal = direct.status === "fulfilled" ? direct.value : null;
-        const dHas = (dVal?.body?.illustManga?.data?.length || 0) > 0;
-        let sHas = false;
+        const dCount = dVal?.body?.illustManga?.data?.length || 0;
+        let sCount = 0;
         let sVal = null;
-        if (!dHas) {
+        if (dCount < 15 || getUrlFilters().mode === "r18") {
             try {
                 sVal = await fetchJson(suffixUrl(query, 100, 1, true));
-                sHas = (sVal?.body?.illustManga?.data?.length || 0) > 0;
+                sCount = sVal?.body?.illustManga?.data?.length || 0;
             } catch {}
         }
+        const useSpace = sCount > dCount;
         const altData = alt.status === "fulfilled" ? alt.value : null;
         const aHas = Boolean(altData?.body?.popular?.permanent?.length || altData?.body?.popular?.recent?.length);
         state.prefetchedAlt = altData;
-        state.prefetched100 = dHas ? dVal : sHas ? sVal : null;
-        return { hasPop: dHas || sHas, useSpace: !dHas && sHas, hasAlt: aHas };
+        state.prefetched100 = useSpace ? sVal : dCount > 0 ? dVal : null;
+        return { hasPop: dCount > 0 || sCount > 0, useSpace, hasAlt: aHas };
     }
 
     async function init() {
