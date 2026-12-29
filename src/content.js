@@ -793,7 +793,12 @@
     function hideOriginal() {
         if (state.grid && document.contains(state.grid)) state.grid.classList.add(CLS_HIDDEN);
         for (const nav of document.querySelectorAll("nav")) {
-            if (nav.id !== ID_NAV && nav.querySelector('a[href*="p="]')) nav.classList.add(CLS_HIDDEN);
+            if (nav.id === ID_NAV || nav.closest("header")) continue;
+            if (nav.querySelector('a[href="/"],a[href="/en/"],input')) continue;
+            const hasPageLink = [...nav.querySelectorAll("a[href]")].some(a =>
+                /[?&]p=\d+/.test(a.getAttribute("href") || "")
+            );
+            if (hasPageLink) nav.classList.add(CLS_HIDDEN);
         }
     }
 
@@ -927,7 +932,11 @@
     }
 
     async function init() {
-        if (!/\/tags\/.+\/(?:illustrations|manga|artworks)/.test(location.pathname)) return;
+        if (!/\/tags\/.+\/(?:illustrations|manga|artworks)/.test(location.pathname)) {
+            state.lastUrl = location.href;
+            exitView(false);
+            return;
+        }
         if (state.lastUrl === location.href && $id(ID_POP)) return;
         state.lastUrl = location.href;
 
@@ -973,6 +982,25 @@
             if (initId !== state.runId) return;
             await enterView(saved.view, saved.bmMin, cached);
         }
+    }
+
+    if (!window.__mashiroRouteBound) {
+        window.__mashiroRouteBound = true;
+        const onRoute = () => setTimeout(() => {
+            if (!/\/tags\/.+\/(?:illustrations|manga|artworks)/.test(location.pathname)) {
+                if (state.view || document.querySelector(`.${CLS_HIDDEN}`)) exitView(false);
+                state.lastUrl = location.href;
+            }
+        }, 60);
+        for (const method of ["pushState", "replaceState"]) {
+            const orig = history[method];
+            history[method] = function (...args) {
+                const ret = orig.apply(this, args);
+                onRoute();
+                return ret;
+            };
+        }
+        window.addEventListener("popstate", onRoute);
     }
 
     init();

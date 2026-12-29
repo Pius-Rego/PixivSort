@@ -1037,7 +1037,12 @@
     function hideOriginal() {
         if (state.grid && document.contains(state.grid)) state.grid.classList.add(CLS_HIDDEN);
         for (const nav of document.querySelectorAll("nav")) {
-            if (nav.id !== ID_NAV && nav.querySelector('a[href*="p="]')) nav.classList.add(CLS_HIDDEN);
+            if (nav.id === ID_NAV || nav.closest("header")) continue;
+            if (nav.querySelector('a[href="/"],a[href="/en/"],input')) continue;
+            const hasPageLink = [...nav.querySelectorAll("a[href]")].some(a =>
+                /[?&]p=\d+/.test(a.getAttribute("href") || "")
+            );
+            if (hasPageLink) nav.classList.add(CLS_HIDDEN);
         }
     }
 
@@ -1198,7 +1203,9 @@
 
     async function init() {
         if (!isTagPage()) {
+            state.lastUrl = location.href;
             $id(ID_MOBILE_BAR)?.remove();
+            if (state.view || document.querySelector(`.${CLS_HIDDEN}`)) exitView(false);
             return;
         }
         if (state.lastUrl === location.href && $id(ID_POP)) return;
@@ -1271,7 +1278,9 @@
     }
     window.addEventListener("popstate", onRoute);
     setInterval(() => {
-        if (location.href !== state.lastUrl && isTagPage()) init();
+        if (location.href !== state.lastUrl || (!isTagPage() && (state.view || document.querySelector(`.${CLS_HIDDEN}`)))) {
+            init();
+        }
     }, 800);
 
     init();
