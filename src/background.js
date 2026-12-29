@@ -11,12 +11,12 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
     if (parsed.hostname === "www.pixiv.net" && /\/tags\/.+\/(?:illustrations|manga|artworks)/.test(parsed.pathname)) {
         chrome.scripting.insertCSS({
             target: { tabId: tabId },
-            files: ["./foreground_styles.css"]
+            files: ["src/styles.css"]
         })
             .then(() => {
                 return chrome.scripting.executeScript({
                     target: { tabId: tabId },
-                    files: ["./foreground.js"]
+                    files: ["src/content.js"]
                 });
             })
             .catch(err => console.log(err));
