@@ -1,6 +1,6 @@
 # PixivSort
 
-A Manifest V3 Chrome extension for browsing Pixiv tag pages by popularity and bookmark tiers without Pixiv Premium.
+A Manifest V3 Chrome extension and mobile-friendly userscript for browsing Pixiv tag pages by popularity and bookmark tiers without Pixiv Premium.
 
 ## Features
 
@@ -14,10 +14,19 @@ A Manifest V3 Chrome extension for browsing Pixiv tag pages by popularity and bo
 
 ## Installation
 
+### Desktop (Chrome Extension)
+
 1. Clone or download this repository.
 2. Open `chrome://extensions` in Chrome.
 3. Enable **Developer mode** (top right).
-4. Click **Load unpacked** and select this project folder.
+4. Click **Load unpacked** and select the `PixivSort` folder.
+
+### Mobile & Any Browser (Userscript)
+
+Works on **iPhone/iPad**, **Android**, and desktop browsers via [`pixivsort.user.js`](./pixivsort.user.js) (includes a compact mobile toggle bar and swipeable bookmark-tier pills):
+
+- **iPhone / iPad (Safari)**: Install the free **Userscripts** app from the App Store, enable it in *Settings → Safari → Extensions*, open [`pixivsort.user.js`](./pixivsort.user.js) → tap **Raw** → **Install**.
+- **Android (Firefox / Kiwi / Edge)**: Install **Tampermonkey** or **Violentmonkey**, open [`pixivsort.user.js`](./pixivsort.user.js) → tap **Raw** to install in one tap.
 
 ## Usage
 
