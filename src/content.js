@@ -459,14 +459,42 @@
         return badge;
     }
 
+    function makeStatsRow(item) {
+        if (item.b == null && item.l == null && item.v == null) return null;
+        const row = document.createElement("div");
+        row.className = "mashiro-stats";
+        const entries = [
+            ["bookmarks", "mashiro-stat-b", item.b, "Bookmarks"],
+            ["likes", "mashiro-stat-l", item.l, "Likes"],
+            ["views", "mashiro-stat-v", item.v, "Views"]
+        ];
+        for (const [key, cls, val, label] of entries) {
+            if (val == null) continue;
+            const span = document.createElement("span");
+            span.className = `mashiro-stat ${cls}`;
+            span.title = `${label}: ${val.toLocaleString()}`;
+            const [vb, d] = METRIC_ICONS[key];
+            span.appendChild(makeSvg(vb, 11, d));
+            const num = document.createElement("span");
+            num.textContent = fmtNum(val);
+            span.appendChild(num);
+            row.appendChild(span);
+        }
+        return row;
+    }
+
     function updateCardBadgeInPlace(item) {
         const card = $id(`inj-art-${item.id}`);
         if (!card) return;
         const wrap = card.querySelector(".mashiro-thumb-wrap");
-        if (!wrap) return;
-        wrap.querySelector(".mashiro-count-badge")?.remove();
-        const badge = makeCountBadge(item);
-        if (badge) wrap.appendChild(badge);
+        if (wrap) {
+            wrap.querySelector(".mashiro-count-badge")?.remove();
+            const badge = makeCountBadge(item);
+            if (badge) wrap.appendChild(badge);
+        }
+        card.querySelector(".mashiro-stats")?.remove();
+        const stats = makeStatsRow(item);
+        if (stats) card.appendChild(stats);
     }
 
     function wireBookmarkBtn(post, item) {
@@ -605,6 +633,8 @@
         }
 
         wireBookmarkBtn(post, item);
+        const stats = makeStatsRow(item);
+        if (stats) post.appendChild(stats);
         return post;
     }
 
@@ -639,9 +669,9 @@
         const exact = getMetricValue(item);
         if (exact != null) return exact;
         const tier = item.tier || 0;
-        if (state.metric === "likes") return tier * 0.5;
-        if (state.metric === "views") return tier * 10;
-        return tier * 0.99;
+        if (state.metric === "likes") return tier * 0.2;
+        if (state.metric === "views") return tier * 5;
+        return tier * 0.5;
     }
 
     function getOrdered() {
@@ -758,37 +788,50 @@
     function updateStatusText() {
         const el = document.querySelector(`#${ID_TOOLBAR} .mashiro-status`);
         const btn = document.querySelector(`#${ID_TOOLBAR} .mashiro-count-btn`);
-        if (btn) btn.disabled = state.enriching || Date.now() < state.rateLimitUntil;
-        if (!el) return;
+        const rem = Math.ceil((state.rateLimitUntil - Date.now()) / 1000);
         const total = state.seen.size;
+        const ranked = [...state.itemMap.values()].filter(x => x.b != null).length;
+
+        if (btn) {
+            if (state.enriching) {
+                btn.disabled = false;
+                btn.textContent = "Stop";
+            } else {
+                btn.disabled = rem > 0 || (total > 0 && ranked >= total);
+                btn.textContent = ranked > 0 && ranked < total ? "Count +60" : "Count page";
+            }
+        }
+        if (!el) return;
         if (!total) {
             el.textContent = state.fetching ? "Loading..." : "";
             return;
         }
-        const rem = Math.ceil((state.rateLimitUntil - Date.now()) / 1000);
         if (rem > 0) {
             el.textContent = `Rate-limited — wait ${rem}s`;
         } else if (state.enriching) {
             el.textContent = `Counting ${state.enrichDone}/${state.enrichTotal}…`;
         } else {
-            const ranked = [...state.itemMap.values()].filter(x => x.b != null).length;
             el.textContent = ranked ? `${ranked}/${total} counted` : `${total} loaded`;
         }
     }
 
     async function enrichCounts(runId, auto = true) {
+        if (!auto && state.enriching) {
+            state.enrichStop = true;
+            return;
+        }
         if (state.enriching || runId !== state.runId || !state.view) return;
         const ordered = getOrdered();
         const start = (state.page - 1) * PAGE_SIZE;
         const pageItems = ordered.slice(start, start + PAGE_SIZE);
-        const uncounted = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
+        const uncountedPage = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
 
         // Always hydrate from IndexedDB first (instant, zero network requests)
-        if (uncounted.length) {
-            const cached = await idbGetMany(uncounted.map(x => x.id));
+        if (uncountedPage.length) {
+            const cached = await idbGetMany(uncountedPage.map(x => x.id));
             if (runId !== state.runId || !state.view) return;
             let hydrated = 0;
-            for (const item of uncounted) {
+            for (const item of uncountedPage) {
                 const rec = cached.get(item.id);
                 if (rec) {
                     item.b = rec.b;
@@ -812,22 +855,29 @@
             return;
         }
 
-        const queue = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
+        let queue = pageItems.filter(x => x.b == null && !state.failedIds.has(x.id));
+        if (!queue.length && !auto) {
+            // Current page is already counted — count the next 60 uncounted artworks
+            queue = ordered.filter(x => x.b == null && !state.failedIds.has(x.id)).slice(0, PAGE_SIZE);
+        }
         if (!queue.length) {
             updateStatusText();
             return;
         }
 
         state.enriching = true;
+        state.enrichStop = false;
         state.enrichDone = 0;
         state.enrichTotal = queue.length;
         updateStatusText();
 
-        // Let thumbnails finish loading before starting API requests
-        await new Promise(r => setTimeout(r, 900));
-        if (runId !== state.runId || !state.view) {
-            state.enriching = false;
-            return;
+        if (auto) {
+            await new Promise(r => setTimeout(r, 900));
+            if (state.enrichStop || runId !== state.runId || !state.view) {
+                state.enriching = false;
+                updateStatusText();
+                return;
+            }
         }
 
         let idx = 0;
@@ -836,11 +886,11 @@
 
         await new Promise(resolve => {
             const pump = () => {
-                if (aborted || runId !== state.runId || !state.view || idx >= queue.length) {
+                if (aborted || state.enrichStop || runId !== state.runId || !state.view || idx >= queue.length) {
                     if (active === 0) resolve();
                     return;
                 }
-                while (!aborted && active < ENRICH_CONCURRENCY && idx < queue.length) {
+                while (!aborted && !state.enrichStop && active < ENRICH_CONCURRENCY && idx < queue.length) {
                     const item = queue[idx++];
                     active++;
                     fetchJson(`https://www.pixiv.net/ajax/illust/${item.id}`, 15000)
@@ -877,7 +927,7 @@
                         .finally(() => {
                             active--;
                             updateStatusText();
-                            if (!aborted && runId === state.runId && state.view && idx < queue.length) {
+                            if (!aborted && !state.enrichStop && runId === state.runId && state.view && idx < queue.length) {
                                 setTimeout(pump, ENRICH_DELAY_MS);
                             } else if (active === 0) {
                                 resolve();
@@ -890,6 +940,7 @@
 
         flushCountWrites();
         state.enriching = false;
+        state.enrichStop = false;
         if (runId === state.runId && state.view) {
             renderPage(false);
             updateStatusText();
@@ -1141,6 +1192,9 @@
                     const cBadge = makeCountBadge(item);
                     if (cBadge) wrap.appendChild(cBadge);
                 }
+                existing.querySelector(".mashiro-stats")?.remove();
+                const stats = makeStatsRow(item);
+                if (stats) existing.appendChild(stats);
                 frag.appendChild(existing);
             } else {
                 const card = buildCard(item);
